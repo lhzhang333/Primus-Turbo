@@ -51,7 +51,7 @@ from flydsl.expr.rocdl import cluster, tdm_ops
 from flydsl.expr.typing import Constexpr, T, as_ir_value
 from flydsl.expr.typing import Vector as Vec
 
-from primus_turbo.flydsl.gemm.gemm_mxfp8_gfx1250_configs import (
+from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_heuristic import (
     DENSE,
     GROUPED_M,
     VARIABLE_K,
