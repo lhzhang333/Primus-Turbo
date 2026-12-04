@@ -150,7 +150,7 @@ def test_gate_accepts(monkeypatch, dims, kwargs, layout):
     [
         pytest.param({"dtype": torch.float16}, {}, id="fp16"),
         pytest.param({"d_v": 192}, {}, id="v_192"),
-        # Head dims 64 and 128 belong to the other gfx1250 family (test_attention_flydsl_gfx1250.py); 96 to neither.
+        # Head dims 64 and 128 belong to the other gfx1250 family (test_attention_flydsl_mha.py); 96 to neither.
         pytest.param({"d_qk": 96, "d_v": 96}, {}, id="head_dim_96"),
         pytest.param({"hkv": 1}, {}, id="gqa"),
         pytest.param({"sq": 96, "skv": 96}, {}, id="sq_not_multiple_of_64"),
