@@ -34,6 +34,9 @@ from typing import Optional
 
 import torch
 
+import primus_turbo.common.envs as envs
+from primus_turbo.common.logger import logger
+
 from .flydsl_version import require_flydsl
 
 require_flydsl()
@@ -42,6 +45,8 @@ from . import flash_attn_bwd_fused_kernel as _fused
 from . import flash_attn_bwd_kernel as _bwd
 from . import flash_attn_fwd_kernel as _fwd
 from .flash_attn_utils import _run_compiled
+from .sched import bwd as _sched
+from .sched import fwd as _sched_fwd
 
 HEAD_DIMS = _bwd.HEAD_DIMS
 if _fwd.HEAD_DIMS != HEAD_DIMS:
@@ -149,6 +154,7 @@ def _check(q, k, v, causal, do=None, o=None, lse=None, window_left=-1):
 
 
 _NUM_CU = {}
+_TOTAL_MEMORY = {}
 
 
 def _num_cu(device) -> int:
@@ -158,14 +164,46 @@ def _num_cu(device) -> int:
     return _NUM_CU[idx]
 
 
+def _total_memory(device) -> float:
+    """Bytes of ``device``'s memory (no bound for one that is not a CUDA device)."""
+    if device.type != "cuda":
+        return math.inf
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    if idx not in _TOTAL_MEMORY:
+        _TOTAL_MEMORY[idx] = torch.cuda.get_device_properties(idx).total_memory
+    return _TOTAL_MEMORY[idx]
+
+
+# The forward on generated tile schedules (sched.fwd: 256-row q blocks on persistent workgroups where the grid allows
+# them, the tile math generated) takes every causal problem of head dim 128 without a sliding window inside its shape
+# rules: it measured faster than the kernels below at every size and grid kind tried on MI455X (1.04x to 1.21x, 22
+# shapes from b1 s128 to b4 s8192).
+FWD_SCHED = True
+
+
+def _sched_fwd_ok(b, sq, skv, hq, hkv, d, causal, wl):
+    return (
+        FWD_SCHED
+        and bool(causal)
+        and wl < 0
+        and d == _sched_fwd.D_QK
+        and _sched_fwd.shape_unsupported_reason(b, sq, skv, hq, hkv) is None
+    )
+
+
 def flash_attn_fwd(q, k, v, softmax_scale=None, causal=True, window_left=-1):
-    """Returns (o [B, Sq, Hq, D] bf16, lse [B, Hq, Sq] fp32 natural log)."""
+    """Returns (o [B, Sq, Hq, D] bf16, lse [B, Hq, Sq] fp32 natural log).
+
+    A causal problem of head dim 128 without a sliding window, inside the sched forward's shape rules (_sched_fwd_ok:
+    Skv a multiple of 64 too), runs on it; anything else on flash_attn_fwd_kernel's tilings."""
     _check(q, k, v, causal, window_left=window_left)
     b, sq, hq, d = q.shape
-    hkv = k.shape[2]
-    wl = _window(window_left, k.shape[1])
+    skv, hkv = k.shape[1], k.shape[2]
+    wl = _window(window_left, skv)
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(d)
+    if _sched_fwd_ok(b, sq, skv, hq, hkv, d, causal, wl):
+        return _sched_fwd.flash_attn_fwd(q, k, v, float(softmax_scale))
     # An under-filled grid is bound by its heaviest workgroup's latency; the small-grid
     # tiling uses 64-row workgroups (BLOCK_M 64 instead of 256) to spread the work.
     grid = -(-sq * (hq // hkv) // _fwd.DEFAULT.block_m) * hkv * b
@@ -331,15 +369,102 @@ def _flash_attn_bwd_fused(do, q, k, v, o, lse, scale, stream):
     return dq, dk, dv
 
 
+# The backward on generated tile schedules (sched: k_dkdv computes S and dP once and stores dS^T into a scratch,
+# k_dqds computes dQ from it; no atomics, bitwise reproducible) takes the causal problems of head dim 128 without a
+# sliding window whose kv blocks fill the machine: its persistent workgroups (one per CU) run whole items, a kv block
+# with all the q heads of its kv head, so a smaller problem would leave CUs idle that the kernels below fill with one
+# workgroup per tile. The same holds for the chunks of kv heads a large problem runs in (sched.ds_chunkings): only
+# the plans whose chunks in flight fill the machine are run (_sched_plans). A call left without a plan, or one the
+# device has no memory for (the sched backward's buffers and the smallest plan's dS scratch), keeps the dispatch it
+# had before these kernels: _sched_bwd. So does every ``deterministic`` call: the two families differ in rounding,
+# and which one a deterministic call runs must not depend on the memory the device has left.
+BWD_SCHED = True
+SCHED_MIN_ITEMS_PER_CU = 1  # kv blocks in flight per CU from which the sched backward runs
+
+
+def _sched_plans(b, sq, skv, hq, hkv, d, causal, wl, device):
+    """The chunk plans the sched backward may run the call on, largest scratch first ((kv heads per chunk, streams,
+    scratch bytes): sched.ds_chunkings' within the dS budget whose chunks in flight hold SCHED_MIN_ITEMS_PER_CU kv
+    blocks per CU and whose scratch the device's memory could hold at all); empty when the call is not that
+    backward's."""
+    if not (BWD_SCHED and causal) or wl >= 0 or d != _sched.D:
+        return []
+    if _sched.shape_unsupported_reason(b, sq, skv, hq, hkv) is not None:
+        return []
+    items = b * _sched.kv_blocks(skv)  # kv blocks of one kv head
+    fill = SCHED_MIN_ITEMS_PER_CU * _num_cu(device)
+    if hkv * items < fill:
+        return []
+    budget = envs.PRIMUS_TURBO_MLA_BWD_DS_SCRATCH_MB << 20
+    plans = [p for p in _sched.ds_chunkings(b, sq, skv, hq, hkv, budget) if p[0] * p[1] * items >= fill]
+    if not plans:
+        logger.warning(
+            f"attention backward: within the dS scratch budget of {budget} bytes (PRIMUS_TURBO_MLA_BWD_DS_SCRATCH_MB) "
+            f"the kernels on tile schedules would run chunks of kv heads too small to fill {device} at batch {b}, "
+            f"seqlen {sq} / {skv}, heads {hq} / {hkv} (as the kernels see the call): the per-tile kernels run.",
+            once=True,
+        )
+        return plans
+    total = _total_memory(device)
+    if plans[0][2] > total:  # no allocation is tried that cannot succeed
+        least = plans[-1][2]
+        plans = [p for p in plans if p[2] <= total]
+        if not plans:
+            logger.warning(
+                f"attention backward: the kernels on tile schedules would hold a dS scratch of {least} bytes at "
+                f"batch {b}, seqlen {sq} / {skv}, heads {hq} / {hkv} (as the kernels see the call), more than the "
+                f"{total} bytes of {device}: the per-tile kernels run.",
+                once=True,
+            )
+    return plans
+
+
+def _sched_bwd(do, q, k, v, o, lse, scale, plans):
+    """The sched backward's (dq, dk, dv) on the first of ``plans`` with memory, or None when the device has no memory
+    for it (the dS scratch of the last plan; its other buffers; its item tables): the caller then goes on with the
+    dispatch the call had before these kernels, whose own buffers may not fit either (the fused backward's fp32 dQ
+    accumulator is twice q). Every allocation of the sched backward comes before its launches, but for k_delta_bshd,
+    which writes buffers of that backward's own: a call that ends here has written nothing the caller sees.
+    sched.scratch_unavailable keeps the later calls from failing the same way while this process holds as much
+    memory (one in sched.RETRY_AFTER is tried all the same)."""
+    b, sq, hq, _ = q.shape
+    skv, hkv = k.shape[1], k.shape[2]
+    least = plans[-1][2]
+    if not _sched.scratch_unavailable(q.device, b, sq, skv, hq, hkv, least):
+        try:
+            return _sched.flash_attn_bwd(do, q, k, v, o, lse, scale, plans)
+        except torch.cuda.OutOfMemoryError:
+            pass
+        # past the handler: inside it the exception still holds the sched backward's frames, and they its buffers
+        _sched.no_memory(q.device, b, sq, skv, hq, hkv, least)
+    logger.warning(
+        f"attention backward: no memory on {q.device} for the kernels on tile schedules at batch {b}, seqlen {sq} / "
+        f"{skv}, heads {hq} / {hkv} (as the kernels see the call): they hold a dS scratch, {least} bytes at least "
+        "here. The per-tile kernels take the call, and the later ones while this process holds as much memory (one "
+        f"in {_sched.RETRY_AFTER} is tried again); their gradients differ from the other kernels' in rounding, and "
+        "they need memory of their own (the fused backward an fp32 dQ accumulator twice the size of q): "
+        "torch.OutOfMemoryError when that is not there either.",
+        once=True,
+    )
+    return None
+
+
 def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, deterministic=False, window_left=-1):
     """Returns (dq, dk, dv) in q/k/v's dtype and layout; dk/dv have Hkv heads.
 
-    Unless ``deterministic``, a causal call of head dim 128 without a window, with Sq a
-    multiple of 64 and Skv of 128, takes the fused backward (_flash_attn_bwd_fused), whose dQ
-    is summed with fp32 atomics: dK/dV are bitwise reproducible, dQ only to rounding.
-    Otherwise, and for every other call (head dim 64 and the sliding window among them): the
-    GQA reduction happens inside k_dkdv (one workgroup streams every q head of its kv head),
-    so every output element is written exactly once: deterministic, no atomics.
+    A ``deterministic`` call, and every call that is not causal, of head dim 64 or with a
+    sliding window: the GQA reduction happens inside k_dkdv (one workgroup streams every q
+    head of its kv head), so every output element is written exactly once: deterministic, no
+    atomics.
+
+    The other calls (causal, head dim 128, no window): a problem large enough to fill the
+    machine with kv blocks, also in the chunks of kv heads its dS scratch budget leaves
+    (_sched_plans), takes the backward on generated tile schedules (sched.bwd), which writes
+    every output element once as well. One that is smaller, or that the device has no memory
+    for (that backward's buffers and dS scratch: _sched_bwd), takes the fused backward
+    (_flash_attn_bwd_fused) when Sq is a multiple of 64 and Skv of 128: its dQ is summed with
+    fp32 atomics, so dK/dV are bitwise reproducible and dQ only to rounding. The rest take
+    the kernels of the first paragraph.
 
     Streams: the dQ chain runs on a side stream (see _SIDE_STREAMS) that first waits for the
     caller's current stream, and the current stream waits for the side stream before this
@@ -364,6 +489,11 @@ def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, determi
     g = hq // hkv
     cz = int(bool(causal))
     stream = torch.cuda.current_stream()
+    plans = [] if deterministic else _sched_plans(b, sq, skv, hq, hkv, d, causal, wl, q.device)
+    if plans:
+        grads = _sched_bwd(do, q, k, v, o, lse, scale, plans)
+        if grads is not None:
+            return grads
     if not deterministic and _fused_ok(sq, skv, d, causal, wl):
         return _flash_attn_bwd_fused(do, q, k, v, o, lse, scale, stream)
     wl = max(wl, 0)  # read by the kernels only when win

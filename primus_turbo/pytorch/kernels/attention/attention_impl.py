@@ -330,7 +330,7 @@ class DenseAttnFwdFlydslBackend(KernelBackend):
             if is_mla_head_dims(q, k, v):
                 out, lse, _ = flash_attn_flydsl_gfx1250_mla_forward_impl(q, k, v, softmax_scale, causal)
             else:
-                out, lse = flash_attn_flydsl_gfx1250_forward_impl(
+                out, lse, _ = flash_attn_flydsl_gfx1250_forward_impl(
                     q, k, v, softmax_scale, causal, int(window_size[0])
                 )
             return (out, lse) if return_lse else out

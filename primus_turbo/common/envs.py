@@ -242,13 +242,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # cannot take to FlyDSL (e.g. seqlen_q % 384 not 0 or 256, see their README). Read at the first
     # MLA backward (attention_flydsl_gfx1250_mla_impl.mla_bwd_impl); another value raises ValueError.
     "PRIMUS_TURBO_MLA_BWD_IMPL": _mla_bwd_impl,
-    # Most dS scratch, in MiB, the FlyDSL gfx1250 MLA backward holds at once (5120 when unset). The backward stores dS
-    # between its dK / dV and dQ kernels, about batch * heads * seqlen_q * seqlen_kv bytes in all (4.33 GB at b2 s4096
-    # h128): all heads on one scratch when that is within this, else the heads in chunks, two in flight, that are
-    # (gfx1250_mla.bwd.ds_chunkings; a few percent slower); below two heads' scratch (0 included) it runs one head at
-    # a time, on that one head's scratch even when it is over this (about batch * seqlen_q * seqlen_kv bytes: 16 GiB
-    # at seqlen 131072; a device without that much free memory raises torch.OutOfMemoryError). Read at every MLA
-    # backward (through the cache); a value that is not a non-negative integer raises ValueError.
+    # Most dS scratch, in MiB, a FlyDSL gfx1250 attention backward that stores dS holds at once (5120 when unset): the
+    # DeepSeek-V3 MLA backward and the causal head-dim-128 backward (`gfx1250.sched`). Each stores dS between its
+    # dK / dV and dQ kernels, about batch * heads * seqlen_q * seqlen_kv bytes in all (MLA: 4.33 GB at b2 s4096 h128;
+    # head dim 128 under the causal mask: 8.0 GiB at b4 s8192 with 32 q heads): all heads on one scratch when that is
+    # within this, else the heads in chunks, two in flight, that are (gfx1250_mla.bwd.ds_chunkings, with GQA
+    # gfx1250.sched.bwd.ds_chunkings in whole kv heads; a few percent slower); below two heads' scratch (0 included)
+    # it runs one head at a time, on that one head's scratch even when it is over this (MLA: about batch * seqlen_q *
+    # seqlen_kv bytes, 16 GiB at seqlen 131072; head dim 128: that times the q heads per kv head, 16 GiB at b1 s65536
+    # with 4). The head-dim-128 backward only runs chunks that fill the device (a 192-row kv block per compute unit
+    # in flight): a call whose chunks within this would be smaller keeps the kernels that store no dS, and so do a
+    # `deterministic` call and a call the device has no memory for (with the later calls while the process holds
+    # as much memory; one in 1024 is tried again); those kernels need memory of their own (the fused backward an
+    # fp32 dQ accumulator twice the size of q) and raise torch.OutOfMemoryError without it. The MLA backward raises
+    # torch.OutOfMemoryError on a device without the memory for its scratch. Read at every such backward (through
+    # the cache); a value that is not a non-negative integer raises ValueError.
     "PRIMUS_TURBO_MLA_BWD_DS_SCRATCH_MB": env_non_negative_int(
         "PRIMUS_TURBO_MLA_BWD_DS_SCRATCH_MB", 5120, "expected a non-negative integer (MiB)"
     ),

@@ -87,7 +87,7 @@ def _gate(monkeypatch, q, k, v, **kwargs):
 
 
 class _LogRecorder:
-    """Stands in for the adapter's logger: records (message, once) of each warning."""
+    """Stands in for a module's logger: records (message, once) of each warning."""
 
     def __init__(self):
         self.warnings = []
@@ -278,49 +278,95 @@ def test_dense_dispatcher_key_tells_apart_what_decides_eligibility():
 
 @needs_flydsl
 @pytest.mark.parametrize(
-    ("window_size", "window_left"),
-    [((-1, -1), -1), ((100, 0), 100), ((100, -1), 100)],
-    ids=["causal", "sliding", "sliding_right_unbounded"],
+    ("layout", "batch", "fold", "window_size", "window_left"),
+    [
+        ("sbhd", 2, True, (-1, -1), -1),
+        ("sbhd", 1, False, (-1, -1), -1),
+        ("bshd", 2, False, (-1, -1), -1),
+        ("bhsd", 2, False, (-1, -1), -1),
+        ("sbhd", 2, True, (100, 0), 100),
+        ("bshd", 2, False, (100, -1), 100),
+    ],
+    ids=["sbhd", "sbhd_b1", "bshd", "bhsd", "sbhd_sliding", "bshd_sliding_right_unbounded"],
 )
-def test_forward_and_backward_route_to_the_gfx1250_kernels(monkeypatch, window_size, window_left):
-    """FlashAttnFunc on "gfx1250": the gfx1250 impls are called with contiguous BSHD tensors
-    and lse [B, Hq, Sq], the backward with the forward's window, and the gfx950 sbhd impls are
-    never reached."""
+def test_forward_and_backward_route_to_the_gfx1250_kernels(
+    monkeypatch, layout, batch, fold, window_size, window_left
+):
+    """FlashAttnFunc on "gfx1250": the gfx1250 kernels' entries get contiguous tensors and lse [B, Hq, Sq] in the
+    kernels' layout, the backward with the forward's window, and the gfx950 sbhd impls are never reached. Contiguous
+    SBHD storage of batch > 1 is handed over as [1, s, b * h, d] without a copy (the batch folded into the heads), any
+    other byte order as contiguous BSHD; the gradients come back shaped like q / k / v, in the storage order the
+    kernels were given."""
+    from primus_turbo.pytorch.kernels.attention import attention_flydsl_gfx1250_impl as adapter
+
     monkeypatch.setattr(attention_impl, "is_gfx1250", lambda: True)
     monkeypatch.setattr(flash_attn_interface, "is_gfx1250", lambda: True)
-    b, sq, skv, hq, hkv = 2, 128, 256, 4, 2
-    calls = []
+    monkeypatch.setattr(adapter, "_unavailable_reason", lambda: None)
+    b, sq, skv, hq, hkv = batch, 128, 256, 4, 2
+    kb, kh = (1, b) if fold else (b, 1)  # the kernels' batch, and their heads per head of the call
+    calls, base = [], {}
 
-    def fwd(q, k, v, softmax_scale=None, causal=True, window_left=-1):
-        calls.append(("fwd", q.is_contiguous(), k.is_contiguous(), softmax_scale, causal, window_left))
-        return torch.zeros_like(q), torch.zeros(b, hq, sq)
+    def fwd(q, k, v, softmax_scale, causal, window_left):
+        calls.append(
+            (
+                "fwd",
+                tuple(q.shape),
+                tuple(k.shape),
+                tuple(v.shape),
+                q.is_contiguous(),
+                k.is_contiguous(),
+                window_left,
+            )
+        )
+        calls.append(("copy", q.data_ptr() != base["q"], k.data_ptr() != base["k"]))
+        return torch.zeros_like(q), torch.zeros(kb, kh * hq, sq)
 
-    def bwd(dout, q, k, v, out, lse, softmax_scale=None, causal=True, deterministic=False, window_left=-1):
-        calls.append(("bwd", tuple(lse.shape), tuple(out.shape), deterministic, window_left))
+    def bwd(dout, q, k, v, out, lse, softmax_scale, causal, deterministic, window_left):
+        calls.append(
+            ("bwd", tuple(dout.shape), dout.is_contiguous(), tuple(lse.shape), deterministic, window_left)
+        )
         return torch.ones_like(q), torch.ones_like(k), torch.ones_like(v)
 
     def forbidden(*args, **kwargs):
         raise AssertionError("gfx950 FlyDSL impl reached on gfx1250")
 
-    monkeypatch.setattr(flash_attn_interface, "flash_attn_flydsl_gfx1250_forward_impl", fwd)
-    monkeypatch.setattr(flash_attn_interface, "flash_attn_flydsl_gfx1250_backward_impl", bwd)
+    monkeypatch.setattr(adapter, "_forward", fwd)
+    monkeypatch.setattr(adapter, "_backward", bwd)
+    monkeypatch.setattr(flash_attn_interface, "flydsl_gfx1250_unsupported_reason", lambda *a: None)
     monkeypatch.setattr(flash_attn_interface, "flash_attn_sbhd_flydsl_forward_impl", forbidden)
     monkeypatch.setattr(flash_attn_interface, "flash_attn_sbhd_flydsl_backward_impl", forbidden)
 
-    # sbhd bytes on purpose: the adapter must hand the kernels contiguous BSHD.
-    q = torch.randn(sq, b, hq, D, dtype=torch.bfloat16).permute(1, 0, 2, 3).requires_grad_()
-    k = torch.randn(skv, b, hkv, D, dtype=torch.bfloat16).permute(1, 0, 2, 3).requires_grad_()
-    v = torch.randn(skv, b, hkv, D, dtype=torch.bfloat16).permute(1, 0, 2, 3).requires_grad_()
+    def make(s, h):
+        if layout == "sbhd":
+            return torch.randn(s, b, h, D, dtype=torch.bfloat16).permute(1, 0, 2, 3)
+        if layout == "bhsd":
+            return torch.randn(b, h, s, D, dtype=torch.bfloat16).transpose(1, 2)
+        return torch.randn(b, s, h, D, dtype=torch.bfloat16)
+
+    q, k, v = (make(s, h).requires_grad_() for s, h in ((sq, hq), (skv, hkv), (skv, hkv)))
+    base.update(q=q.data_ptr(), k=k.data_ptr())
     GlobalBackendManager.set_attn_backend(BackendType.FLYDSL, PrecisionType.BF16_FP16_FP32)
     try:
-        out = flash_attn_func(q, k, v, causal=True, window_size=window_size)
+        out, lse = flash_attn_func(q, k, v, causal=True, window_size=window_size, return_lse=True)
         out.sum().backward()
     finally:
         GlobalBackendManager.set_attn_backend(None, PrecisionType.BF16_FP16_FP32)
 
-    assert calls[0] == ("fwd", True, True, None, True, window_left)
+    assert calls[0] == (
+        "fwd",
+        (kb, sq, kh * hq, D),
+        (kb, skv, kh * hkv, D),
+        (kb, skv, kh * hkv, D),
+        True,
+        True,
+        window_left,
+    )
+    # contiguous storage in the kernels' order is not copied: SBHD when it folds (and at batch 1), BSHD as is
+    assert calls[1] == ("copy", *2 * (layout == "bhsd",))
     # deterministic=False is flash_attn_func's default
-    assert calls[1] == ("bwd", (b, hq, sq), (b, sq, hq, D), False, window_left)
+    assert calls[2] == ("bwd", (kb, sq, kh * hq, D), True, (kb, kh * hq, sq), False, window_left)
+    assert out.shape == (b, sq, hq, D) and lse.shape == (b, hq, sq)
+    assert q.grad.shape == (b, sq, hq, D) and torch.all(q.grad == 1)
     assert k.grad.shape == (b, skv, hkv, D) and torch.all(k.grad == 1)
 
 
@@ -798,6 +844,24 @@ def test_compiled_launchers_are_cached_per_constexpr_value(monkeypatch):
     assert utils._constexpr_values(fused.launch_dkdv_fused_sp, list(range(24))) == (22,)
 
 
+@pytest.fixture
+def tile_kernels_backward(monkeypatch):
+    """The backward of the per-tile kernels (two-kernel or fused) at every size: what a causal problem below the
+    sched backward's size, a non-causal one or one outside the sched backward's shape rules runs."""
+    from primus_turbo.flydsl.attention.gfx1250 import interface
+
+    monkeypatch.setattr(interface, "BWD_SCHED", False)
+
+
+@pytest.fixture
+def tile_kernels_forward(monkeypatch):
+    """The forward of flash_attn_fwd_kernel's tilings at every size: what a non-causal problem or a causal one outside
+    the sched forward's shape rules (seqlen_kv a multiple of 32 only) runs."""
+    from primus_turbo.flydsl.attention.gfx1250 import interface
+
+    monkeypatch.setattr(interface, "FWD_SCHED", False)
+
+
 @needs_flydsl
 @pytest.mark.parametrize(
     ("shape", "dkdv_chain", "dq_chain"),
@@ -810,7 +874,7 @@ def test_compiled_launchers_are_cached_per_constexpr_value(monkeypatch):
     ],
     ids=["llama3.1-8b", "small_grid", "dkdv_unsplit", "dq_unsplit", "gqa2_unsplit"],
 )
-def test_backward_kernels_and_streams(monkeypatch, shape, dkdv_chain, dq_chain):
+def test_backward_kernels_and_streams(monkeypatch, tile_kernels_backward, shape, dkdv_chain, dq_chain):
     """deterministic=True: flash_attn_bwd on meta tensors with the launches and streams faked, so
     no GPU kernel runs:
     k_delta_bshd on the caller's stream, the fork, the dK/dV chain on the caller's stream and
@@ -964,7 +1028,9 @@ def _check(got, ref, min_db=40.0):
         "window_covering_every_key",
     ],
 )
-def test_fused_backward_launch_plan(monkeypatch, shape, causal, deterministic, window_left, chain):
+def test_fused_backward_launch_plan(
+    monkeypatch, tile_kernels_forward, tile_kernels_backward, shape, causal, deterministic, window_left, chain
+):
     """Which calls take the fused backward (dQ inside the dK/dV kernel, fp32 dQ atomics): causal, head dim 128,
     no sliding window (one that covers every key is none), Skv a multiple of 128 (Sq is always one of 64 here) and
     not deterministic. Its launches all go to the caller's stream, in order; chain None means the two-kernel path
@@ -1037,7 +1103,7 @@ _NUMERIC_SHAPES = {
 
 
 @needs_flydsl
-def test_numeric_shapes_reach_every_kernel_variant(monkeypatch):
+def test_numeric_shapes_reach_every_kernel_variant(monkeypatch, tile_kernels_forward, tile_kernels_backward):
     """The shapes of test_matches_reference reach both forward tilings at every GQA ratio (the
     tiling picked for a device of 256 CUs), split and unsplit dK/dV, split and grouped dQ, and
     the fused backward split and unsplit.
@@ -1085,7 +1151,7 @@ def test_numeric_shapes_reach_every_kernel_variant(monkeypatch):
 @pytest.mark.parametrize("shape", list(_NUMERIC_SHAPES.values()), ids=list(_NUMERIC_SHAPES))
 @pytest.mark.parametrize("causal", [True, False])
 @pytest.mark.parametrize("deterministic", [False, True], ids=["fast", "deterministic"])
-def test_matches_reference(shape, causal, deterministic):
+def test_matches_reference(tile_kernels_forward, tile_kernels_backward, shape, causal, deterministic):
     """Covers both forward variants (grid below / above the CU count) at every GQA ratio and the
     backward's split-K (small grids), grouped dQ (large grids) and unsplit dK/dV (dkdv_unsplit,
     whose Skv/32 * Hkv * B = 2048 kv tiles fill the machine twice; gqa2_large_grid) paths.
@@ -1164,7 +1230,7 @@ def test_backward_is_deterministic(d, window_size):
 
 @needs_gfx1250
 @pytest.mark.parametrize("shape", [(2, 1024, 1024, 32, 8), (2, 4096, 4096, 32, 8)], ids=["split", "unsplit"])
-def test_fused_backward_repeats(shape):
+def test_fused_backward_repeats(tile_kernels_backward, shape):
     """The fused backward sums dQ with fp32 atomics in no fixed order: out, lse, dK and dV are
     still bitwise reproducible, dQ to rounding only."""
     q, k, v, dout = _inputs(*shape)
@@ -1207,6 +1273,621 @@ def test_torch_compile_fullgraph():
     _check((out, lse, q_.grad, k_.grad, v_.grad), ref)
 
 
+# ---------------------------------------------------------------------------
+# The forward on generated tile schedules (interface._sched_fwd)
+# ---------------------------------------------------------------------------
+@needs_flydsl
+@pytest.mark.parametrize(
+    ("shape", "causal", "taken", "grid"),
+    [
+        ((4, 8192, 8192, 32, 8), True, True, (256, 32)),  # persistent workgroups, one per CU
+        ((1, 2048, 2048, 32, 8), True, True, (0, 8)),  # an odd number of steps: one workgroup per q block
+        ((1, 448, 448, 16, 1), True, True, (0, 2)),  # not whole q blocks
+        ((1, 256, 512, 8, 2), True, True, (0, 1)),  # seqlen_q < seqlen_kv
+        ((1, 128, 128, 2, 1), True, True, (0, 1)),  # no size rule
+        ((4, 8192, 8192, 32, 8), False, False, None),
+        ((1, 256, 288, 8, 2), True, False, None),  # seqlen_kv not a multiple of 64
+    ],
+    ids=["llama3.1-8b", "odd_steps", "seq_448", "sq_lt_skv", "toy", "non_causal", "skv_x32"],
+)
+def test_sched_forward_dispatch(monkeypatch, shape, causal, taken, grid):
+    """Which calls take the sched forward (every causal one inside its shape rules), with which launch grid
+    (workgroups of the persistent schedule or 0, q blocks) on a device of 256 CUs."""
+    from primus_turbo.flydsl.attention.gfx1250 import interface
+
+    b, sq, skv, hq, hkv = shape
+    q, k, v = _meta(b, sq, skv, hq, hkv)
+    calls = []
+    monkeypatch.setattr(interface, "_num_cu", lambda device: 256)
+    monkeypatch.setattr(interface._fwd, "flash_attn_fwd", lambda *a, **kw: calls.append("tile"))
+    monkeypatch.setattr(interface._sched_fwd, "flash_attn_fwd", lambda *a, **kw: calls.append("sched"))
+    interface.flash_attn_fwd(q, k, v, causal=causal)
+    assert calls == ["sched" if taken else "tile"]
+    if taken:
+        assert interface._sched_fwd.launch_grid(q, k) == grid
+
+
+@needs_gfx1250
+@pytest.mark.parametrize(
+    "shape", [(2, 1024, 1024, 64, 32), (1, 1024, 1024, 32, 8)], ids=["persistent_grid", "block_per_workgroup"]
+)
+def test_sched_forward_matches_reference(shape):
+    """The default dispatch of two grids the sched backward's cases do not reach: persistent workgroups (with the
+    sched backward) and one workgroup per q block over several q blocks (with the per-tile backward kernels);
+    against the fp32 reference, out and lse bitwise the same when repeated."""
+    q, k, v, dout = _inputs(*shape)
+    first = _run(q, k, v, dout, True)
+    _check(first, _reference(q, k, v, dout, True))
+    for name, a, b in zip(("out", "lse"), first, _run(q, k, v, dout, True)):
+        assert torch.equal(a, b), f"{name} differs between two runs"
+
+
+# ---------------------------------------------------------------------------
+# The backward on generated tile schedules (interface._sched)
+# ---------------------------------------------------------------------------
+def _sched_backward_on_host(monkeypatch):
+    """(interface, events, log): the backward's launches on meta tensors are recorded instead of issued, ("tile",
+    name) for the per-tile kernels, (launcher, stream name) for the sched backward, ("wait", stream, other) for a
+    join; the warnings of both hosts go to ``log``."""
+    from primus_turbo.flydsl.attention.gfx1250 import interface
+
+    sched = interface._sched
+    events, log = [], _LogRecorder()
+
+    class FakeStream:
+        cuda_stream = 0
+
+        def __init__(self, name):
+            self.name = name
+
+        def wait_stream(self, other):
+            events.append(("wait", self.name, other.name))
+
+    caller = FakeStream("caller")
+    monkeypatch.setattr(interface, "_num_cu", lambda device: 256)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: caller)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device=None: FakeStream("side"))
+    monkeypatch.setattr(interface, "_SIDE_STREAMS", {})
+    monkeypatch.setattr(sched, "_SIDE_STREAMS", {})
+    monkeypatch.setattr(sched, "_NO_ROOM", {})
+    monkeypatch.setattr(sched, "_REFUSED", {})
+    monkeypatch.setattr(interface, "logger", log)
+    monkeypatch.setattr(sched, "logger", log)
+    monkeypatch.setattr(interface, "_launch", lambda name, launcher, args: events.append(("tile", name)))
+    monkeypatch.setattr(
+        sched, "_launch", lambda launcher, args: events.append((launcher.func.__name__, args[-1].name))
+    )
+    monkeypatch.setattr(sched._items, "item_table", lambda *a: (torch.empty(1, device="meta"), 256, 2))
+    return interface, events, log
+
+
+class _Held:
+    """``nbytes`` of device memory, counted in ``mem.own`` until what holds this object is collected."""
+
+    def __init__(self, mem, nbytes):
+        self.mem, self.nbytes = mem, nbytes
+        mem.own += nbytes
+
+    def __del__(self):
+        self.mem.own -= self.nbytes
+
+
+def _sched_host_memory(monkeypatch, sched, held, room):
+    """The device memory of the sched backward on meta tensors, as sched._in_use and sched._alloc_scratch see it:
+    the process holds ``mem.held`` bytes, and on top the buffers and the dS scratch of a backward for as long as
+    something refers to them (the backward's frames; the traceback of an error while it is handled); a dS scratch
+    finds memory up to ``mem.room`` bytes; ``mem.asked`` lists the scratch sizes asked for."""
+    mem = types.SimpleNamespace(held=held, room=room, own=0, asked=[])
+    delta_launch, alloc = sched._delta_launch, sched._alloc_scratch
+
+    def buffers(*args):
+        launch, bufs = delta_launch(*args)
+        bufs[0].held = _Held(mem, sum(t.numel() * t.element_size() for t in bufs))
+        return launch, bufs
+
+    def scratch(nbytes, device):
+        mem.asked.append(nbytes)
+        if nbytes > mem.room:
+            raise torch.cuda.OutOfMemoryError(f"no memory for {nbytes} bytes")
+        ds = alloc(nbytes, device)
+        ds.held = _Held(mem, nbytes)
+        return ds
+
+    monkeypatch.setattr(sched, "_in_use", lambda device: mem.held + mem.own)
+    monkeypatch.setattr(sched, "_delta_launch", buffers)
+    monkeypatch.setattr(sched, "_alloc_scratch", scratch)
+    return mem
+
+
+def _sched_launches(interface, events, shape, deterministic=False):
+    """The launches of one backward on meta tensors of ``shape``, in order: the sched backward's by launcher name,
+    the per-tile kernels' by kernel name."""
+    b, sq, skv, hq, hkv = shape
+    q, k, v = _meta(b, sq, skv, hq, hkv)
+    lse = torch.empty(b, hq, sq, device="meta")
+    events.clear()
+    dq, dk, dv = interface.flash_attn_bwd(q, q, k, v, q, lse, deterministic=deterministic)
+    assert (dq.shape, dk.shape, dv.shape) == (q.shape, k.shape, v.shape)
+    return [e[1] if e[0] == "tile" else e[0] for e in events if e[0] != "wait"]
+
+
+def _sched_plans(interface, shape):
+    """The chunk plans interface.flash_attn_bwd gives the sched backward for a causal call of ``shape``."""
+    return interface._sched_plans(*shape, D, True, -1, torch.device("meta"))
+
+
+_LLAMA = (4, 8192, 8192, 32, 8)
+# the per-tile kernels of _LLAMA: the fused backward, and the two-kernel one of a deterministic call
+_PER_TILE = {False: ["delta", "dkdv_fused", "dq_cvt"], True: ["delta", "dkdv", "dqg"]}
+_SCHED_CHUNK = ["launch_dkdv", "launch_dqds"]
+
+
+@needs_flydsl
+@pytest.mark.parametrize(
+    ("shape", "causal", "taken"),
+    [
+        ((4, 8192, 8192, 32, 8), True, True),  # 4 * 8 * 43 kv blocks on 256 CUs
+        ((2, 1024, 1024, 64, 32), True, True),
+        ((2, 2048, 2048, 32, 8), True, False),  # 176 kv blocks: under one per CU
+        ((4, 8192, 8192, 32, 8), False, False),
+        ((4, 8192, 8224, 32, 8), True, False),  # seqlen_kv not a multiple of 64
+    ],
+    ids=["llama3.1-8b", "gqa2", "small", "non_causal", "skv_x32"],
+)
+def test_sched_backward_launch_plan(monkeypatch, shape, causal, taken):
+    """Which calls take the sched backward (never a deterministic one: the kernels it runs must not depend on the
+    memory the device has left), and its launches: k_delta_bshd, then k_dkdv and k_dqds per chunk of kv heads within
+    the scratch budget (meta tensors: all on the caller's stream; on a device the chunks alternate between it and a
+    side stream)."""
+    interface, events, log = _sched_backward_on_host(monkeypatch)
+    sched = interface._sched
+    b, sq, skv, hq, hkv = shape
+    q, k, v = _meta(b, sq, skv, hq, hkv)
+    lse = torch.empty(b, hq, sq, device="meta")
+    for deterministic in (False, True):
+        events.clear()
+        dq, dk, dv = interface.flash_attn_bwd(q, q, k, v, q, lse, causal=causal, deterministic=deterministic)
+        assert (dq.shape, dk.shape, dv.shape) == (q.shape, k.shape, v.shape)
+        if not taken or deterministic:
+            assert events and all(e[0] in ("tile", "wait") for e in events)
+            continue
+        chunks = -(-hkv // sched.ds_chunkings(b, sq, skv, hq, hkv, 5120 << 20)[0][0])
+        assert events == [("launch_delta", "caller")] + chunks * [
+            ("launch_dkdv", "caller"),
+            ("launch_dqds", "caller"),
+        ]
+
+
+@needs_flydsl
+def test_sched_backward_without_scratch_memory(monkeypatch):
+    """No memory for the dS scratch of any plan: the call keeps the dispatch it had (the fused backward), and so do
+    the next calls while the process holds as much memory, without another try; a smaller problem still takes the
+    sched backward, and the same one again once the process holds less by the margin."""
+    interface, events, log = _sched_backward_on_host(monkeypatch)
+    sched = interface._sched
+    held = 8 << 30
+    mem = _sched_host_memory(monkeypatch, sched, held, room=0)
+    own = sched._own_bytes(*_LLAMA)
+    plans = [nbytes for _, _, nbytes in _sched_plans(interface, _LLAMA)]
+    least = plans[-1]
+    assert len(plans) == 2 and least == 2 * sched.ds_scratch_bytes(4, 8192, 8192, 4)
+
+    # every plan is asked for once; k_delta_bshd went out before
+    assert _sched_launches(interface, events, _LLAMA) == ["launch_delta"] + _PER_TILE[False]
+    assert mem.asked == plans
+    assert sched._NO_ROOM == {torch.device("meta"): held + own + least}
+    assert _sched_launches(interface, events, _LLAMA) == _PER_TILE[False]
+    assert mem.asked == plans and sched._REFUSED == {torch.device("meta"): 1}
+
+    mem.room = 1 << 40
+    small = (2, 1024, 1024, 64, 32)
+    assert _sched_launches(interface, events, small) == ["launch_delta"] + _SCHED_CHUNK
+    assert mem.asked == plans + [sched.ds_chunkings(*small, 5120 << 20)[0][2]]
+    mem.held = held - sched._margin(least) + 1
+    assert _sched_launches(interface, events, _LLAMA) == _PER_TILE[False]
+    mem.held = held - sched._margin(least)
+    # the larger plan would still pass the record: one kv head per chunk, two in flight
+    assert _sched_launches(interface, events, _LLAMA) == ["launch_delta"] + 8 * _SCHED_CHUNK
+    assert mem.asked[-1] == least and len(mem.asked) == len(plans) + 2
+    fell_back = [msg for msg, _ in log.warnings if "as the kernels see the call" in msg]
+    assert len(fell_back) == 3 and "torch.OutOfMemoryError" in fell_back[0]
+    assert all(once for _, once in log.warnings)
+
+
+@needs_flydsl
+def test_sched_backward_leaves_deterministic_calls_alone(monkeypatch):
+    """A deterministic call runs the two-kernel backward whatever memory the device has: no scratch is asked for, no
+    record made or read."""
+    interface, events, log = _sched_backward_on_host(monkeypatch)
+    sched = interface._sched
+    mem = _sched_host_memory(monkeypatch, sched, held=8 << 30, room=1 << 40)
+    assert _sched_launches(interface, events, _LLAMA, deterministic=True) == _PER_TILE[True]
+    mem.room = 0
+    assert _sched_launches(interface, events, _LLAMA) == ["launch_delta"] + _PER_TILE[False]
+    refused = dict(sched._REFUSED)
+    assert _sched_launches(interface, events, _LLAMA, deterministic=True) == _PER_TILE[True]
+    assert len(mem.asked) == 2 and sched._REFUSED == refused
+
+
+@needs_flydsl
+def test_sched_backward_takes_smaller_chunks_without_memory(monkeypatch):
+    """A plan whose dS scratch finds no memory gives way to the next smaller one, on the sched kernels. The next
+    calls do not ask for the plan that failed, until the record has kept RETRY_AFTER plans from being tried or the
+    process holds less by the plan's margin."""
+    interface, events, log = _sched_backward_on_host(monkeypatch)
+    sched = interface._sched
+    dev, held = torch.device("meta"), 8 << 30
+    mem = _sched_host_memory(monkeypatch, sched, held, room=3 << 30)
+    monkeypatch.setattr(sched, "RETRY_AFTER", 2)
+    own = sched._own_bytes(*_LLAMA)
+    plans = _sched_plans(interface, _LLAMA)
+    (large, small), record = (nbytes for _, _, nbytes in plans), held + own + plans[0][2]
+    assert large > mem.room > small and plans[1][:2] == (1, 2)
+    smaller, whole = ["launch_delta"] + 8 * _SCHED_CHUNK, ["launch_delta"] + 4 * _SCHED_CHUNK
+
+    assert _sched_launches(interface, events, _LLAMA) == smaller
+    assert mem.asked == [large, small] and sched._NO_ROOM == {dev: record} and not sched._REFUSED
+    for refused in (1, 2):  # the plan that failed is passed over
+        assert _sched_launches(interface, events, _LLAMA) == smaller
+        assert mem.asked == [large, small] + refused * [small] and sched._REFUSED == {dev: refused}
+    assert _sched_launches(interface, events, _LLAMA) == smaller  # tried again: it fails again
+    assert mem.asked[-2:] == [large, small] and len(mem.asked) == 6
+    assert sched._NO_ROOM == {dev: record} and not sched._REFUSED
+    assert [msg for msg, _ in log.warnings] == 2 * [
+        f"attention backward: no memory on meta for a {large}-byte dS scratch and its item tables; "
+        "smaller head chunks are tried"
+    ]
+
+    mem.room = 1 << 40  # the record is a total, not a size: the plan is back once the process holds less
+    mem.held = held - sched._margin(large) + 1
+    assert _sched_launches(interface, events, _LLAMA) == smaller and mem.asked[-1] == small
+    mem.held = held - sched._margin(large)
+    assert _sched_launches(interface, events, _LLAMA) == whole and mem.asked[-1] == large
+    assert sched._NO_ROOM == {dev: record}
+
+
+@needs_flydsl
+@pytest.mark.parametrize("failing", ["buffers", "tables", "tables_of_the_first_plan"])
+def test_sched_backward_without_memory_for_its_buffers_or_tables(monkeypatch, failing):
+    """torch.OutOfMemoryError from the sched backward's own buffers, or from the item tables of every plan, ends
+    like one from the scratch: the per-tile kernels run, and the next call is not tried. The record is made of what
+    the process holds once the failed backward's buffers are gone. Tables that fail for the first plan only leave
+    the call to the next plan, with that plan's scratch out of the recorded level."""
+    interface, events, log = _sched_backward_on_host(monkeypatch)
+    sched = interface._sched
+    mem = _sched_host_memory(monkeypatch, sched, held=8 << 30, room=1 << 40)
+    own = sched._own_bytes(*_LLAMA)
+    plans = _sched_plans(interface, _LLAMA)
+    tried, table = [], sched._items.item_table
+
+    def no_buffers(*args):
+        tried.append("buffers")
+        got = _Held(mem, 64 << 20)  # what the backward holds when a buffer of its own finds no memory
+        raise torch.cuda.OutOfMemoryError(f"no memory for the buffers after the first {got.nbytes} bytes")
+
+    def no_tables(b, sq, skv, hq, hkv, h0, hc, ncu, device):
+        tried.append(hc)
+        if failing == "tables" or hc == plans[0][0]:
+            raise torch.cuda.OutOfMemoryError("no memory for a table")
+        return table(b, sq, skv, hq, hkv, h0, hc, ncu, device)
+
+    if failing == "buffers":
+        monkeypatch.setattr(sched, "_delta_launch", no_buffers)
+    else:
+        monkeypatch.setattr(sched._items, "item_table", no_tables)
+    first = _sched_launches(interface, events, _LLAMA)
+    assert mem.own == 0
+    if failing == "tables_of_the_first_plan":
+        assert first == ["launch_delta"] + 8 * _SCHED_CHUNK
+        assert mem.asked == [plans[0][2], plans[1][2]] and tried == [plans[0][0]] + 8 * [plans[1][0]]
+        assert sched._NO_ROOM == {torch.device("meta"): mem.held + own + plans[0][2]}
+        return
+    assert first == (["launch_delta"] if failing == "tables" else []) + _PER_TILE[False]
+    assert mem.asked == ([nbytes for _, _, nbytes in plans] if failing == "tables" else [])
+    assert sched._NO_ROOM == {torch.device("meta"): mem.held + own + plans[-1][2]}
+    attempts = len(tried)
+    assert _sched_launches(interface, events, _LLAMA) == _PER_TILE[False]
+    assert len(tried) == attempts
+    assert sum("as the kernels see the call" in msg for msg, _ in log.warnings) == 2
+
+
+@needs_flydsl
+def test_sched_backward_no_room_record(monkeypatch):
+    """The record of a total that found no memory on a device: it refuses a call whose least need (its buffers and
+    its smallest scratch: one kv head's unless given) comes within the margin of it, only a smaller total replaces
+    it, and it is dropped once the process holds as much as the record or after RETRY_AFTER refused calls. The
+    margin leaves the plan below a failed one in reach, with room to spare."""
+    from primus_turbo.flydsl.attention.gfx1250.sched import bwd as sched
+
+    dev, held = torch.device("meta"), [0]
+    monkeypatch.setattr(sched, "_in_use", lambda device: held[0])
+    monkeypatch.setattr(sched, "_NO_ROOM", {})
+    monkeypatch.setattr(sched, "_REFUSED", {})
+    monkeypatch.setattr(sched, "RETRY_AFTER", 3)
+    own, per_head = sched._own_bytes(*_LLAMA), sched.ds_scratch_bytes(4, 8192, 8192, 4)
+    assert own == 4 * 8192 * (32 + 2 * 8) * D * 2 + 2 * 4 * 32 * 8192 * 4
+    record = 16 << 30
+    edge = (
+        record - own - per_head - sched._margin(per_head)
+    )  # the most the process holds for the call to be tried
+
+    assert not sched.scratch_unavailable(dev, *_LLAMA)
+    sched._record(dev, record)
+    sched._record(dev, record + 1)
+    assert sched._NO_ROOM == {dev: record}
+    held[0] = edge
+    assert not sched.scratch_unavailable(dev, *_LLAMA) and not sched._REFUSED
+    assert not sched.scratch_unavailable(dev, *_LLAMA, per_head)
+    assert sched.scratch_unavailable(dev, *_LLAMA, 2 * per_head) and sched._REFUSED.pop(dev) == 1
+    held[0] = edge + 1
+    for _ in range(3):
+        assert sched.scratch_unavailable(dev, *_LLAMA)
+    assert sched._NO_ROOM == {dev: record} and sched._REFUSED == {dev: 3}
+    assert not sched.scratch_unavailable(torch.device("cpu"), *_LLAMA)  # another device's record
+    assert not sched.scratch_unavailable(dev, *_LLAMA)  # the call after RETRY_AFTER refused ones tries again
+    assert not sched._NO_ROOM and not sched._REFUSED
+
+    for nbytes in (None, 2 * per_head):  # what a failed call leaves: refused at the same level
+        least = per_head if nbytes is None else nbytes
+        sched.no_memory(dev, *_LLAMA, nbytes)
+        assert sched._NO_ROOM == {dev: held[0] + own + least}
+        assert sched.scratch_unavailable(dev, *_LLAMA, nbytes)
+        held[0] += own + least  # the process holds what found no memory
+        assert not sched.scratch_unavailable(dev, *_LLAMA, nbytes)
+        assert not sched._NO_ROOM and not sched._REFUSED
+
+    assert [sched._margin(n) for n in (1 << 30, 64 << 20, 8 << 20, 1024)] == [1 << 27, 8 << 20, 1 << 20, 128]
+    # ds_chunkings' plans step down by a fifth at least (5 kv heads: 5 on one scratch, then 2 + 2 on two), so the
+    # plan below one that failed stays outside the margin of the failed total, also when the process holds a tenth
+    # of that plan more by then
+    steps = [
+        a[2] / b[2]
+        for hkv in range(1, 70)
+        for plans in [sched.ds_chunkings(1, 256, 256, hkv, hkv, 1 << 40)]
+        for a, b in zip(plans, plans[1:])
+    ]
+    assert min(steps) == 1.25
+    for nbytes in (1024, 4 << 20, 63 << 20, 65 << 20, 1 << 30):
+        sched._NO_ROOM[dev] = nbytes + nbytes // 4
+        assert not sched._no_room(dev, nbytes // 10, nbytes) and sched._no_room(dev, 0, nbytes + nbytes // 4)
+
+
+@needs_flydsl
+@pytest.mark.parametrize(
+    ("shape", "budget_mb", "plans"),
+    [
+        (_LLAMA, 5120, [(2, 2), (1, 2)]),  # one kv head alone is 4 * 43 kv blocks: under one per CU
+        (_LLAMA, 2100, [(1, 2)]),
+        (_LLAMA, 1100, []),
+        ((1, 8192, 8192, 128, 32), 5120, [(8, 2), (4, 2)]),  # Megatron's fold: 43 kv blocks per kv head
+        ((1, 8192, 8192, 128, 32), 1100, []),
+        (
+            (1, 65536, 65536, 4, 1),
+            5120,
+            [(1, 1)],
+        ),  # 342 kv blocks: the one kv head runs, 16 GiB over the budget
+    ],
+    ids=["llama", "llama_2g", "llama_1g", "fold", "fold_1g", "long"],
+)
+def test_sched_backward_runs_chunks_that_fill_the_machine(monkeypatch, shape, budget_mb, plans):
+    """Of the chunk plans within the dS budget, the sched backward gets those whose chunks in flight hold a kv block
+    per CU; a call left without one keeps the per-tile kernels, and the log says why."""
+    import primus_turbo.common.envs as envs
+
+    interface, events, log = _sched_backward_on_host(monkeypatch)
+    envs.set_env("PRIMUS_TURBO_MLA_BWD_DS_SCRATCH_MB", str(budget_mb))
+    try:
+        assert [p[:2] for p in _sched_plans(interface, shape)] == plans
+        launches = _sched_launches(interface, events, shape)
+    finally:
+        envs.set_env("PRIMUS_TURBO_MLA_BWD_DS_SCRATCH_MB", None)
+    if plans:
+        chunks = -(-shape[4] // plans[0][0])
+        assert launches == ["launch_delta"] + chunks * _SCHED_CHUNK
+    else:
+        assert "launch_delta" not in launches and launches[0] == "delta"
+        assert all("too small to fill" in msg and once for msg, once in log.warnings) and log.warnings
+
+
+@needs_flydsl
+def test_sched_backward_asks_for_no_scratch_larger_than_the_device(monkeypatch):
+    """A dS scratch the memory of the device could not hold at all is not asked for: the per-tile kernels run."""
+    interface, events, log = _sched_backward_on_host(monkeypatch)
+    long = (1, 65536, 65536, 4, 1)  # one kv head: 16 GiB of dS
+    assert [p[:2] for p in _sched_plans(interface, long)] == [(1, 1)]
+    monkeypatch.setattr(interface, "_total_memory", lambda device: 12 << 30)
+    assert _sched_plans(interface, long) == []
+    launches = _sched_launches(interface, events, long)
+    assert "launch_delta" not in launches and launches[0] == "delta"
+    assert log.warnings and all("more than the" in msg and once for msg, once in log.warnings)
+
+
+@needs_flydsl
+def test_sched_backward_joins_its_side_stream_when_a_launch_raises():
+    """The caller's stream waits for the side stream also when a launch raised: the kernels the side stream already
+    runs still write the backward's buffers."""
+    from primus_turbo.flydsl.attention.gfx1250.sched import bwd as sched
+
+    calls = []
+
+    class Stream:
+        def __init__(self, name):
+            self.name = name
+
+        def wait_stream(self, other):
+            calls.append((self.name, other.name))
+
+    main, side = Stream("main"), Stream("side")
+    with pytest.raises(RuntimeError, match="launch"), sched._joined(main, side):
+        raise RuntimeError("launch")
+    assert calls == [("side", "main"), ("main", "side")]
+    calls.clear()
+    with sched._joined(main, None):
+        pass
+    assert calls == []
+
+
+@needs_flydsl
+def test_sched_backward_scratch_chunks():
+    """The dS scratch of the Llama-3.1-8B training shape is 8.0 GiB: whole within a 10 GiB budget, two kv heads per
+    chunk on two streams within the default 5 GiB, one kv head at a time when not even two fit."""
+    from primus_turbo.flydsl.attention.gfx1250.sched import bwd
+
+    whole = bwd.ds_scratch_bytes(4, 8192, 8192, 32)
+    assert 8 << 30 < whole < 9 << 30
+    assert bwd.ds_chunkings(4, 8192, 8192, 32, 8, 10 << 30)[0] == (8, 1, whole)
+    assert bwd.ds_chunkings(4, 8192, 8192, 32, 8, 5120 << 20)[0] == (2, 2, whole // 2)
+    assert bwd.ds_chunkings(4, 8192, 8192, 32, 8, 1 << 30) == [(1, 1, whole // 8)]
+
+
+_SCHED_SHAPES = {
+    "gqa4": (2, 256, 256, 8, 2),
+    "mha": (1, 512, 512, 4, 4),
+    "sq_lt_skv": (1, 256, 512, 8, 2),
+    "gqa16_idle_rows": (1, 448, 448, 16, 1),  # the last kv block's rows past seqlen_kv
+    "three_kv_heads": (3, 640, 832, 12, 3),
+}
+
+
+@needs_gfx1250
+@pytest.mark.parametrize("shape", list(_SCHED_SHAPES.values()), ids=list(_SCHED_SHAPES))
+def test_sched_backward_matches_reference(monkeypatch, shape):
+    """The sched backward at every size (the size rule lifted): against the fp32 reference, and bitwise the same when
+    repeated, with one kv head per chunk as on one scratch, and with those chunks on two streams in turn."""
+    import primus_turbo.common.envs as envs
+    from primus_turbo.flydsl.attention.gfx1250 import interface
+
+    sched = interface._sched
+    monkeypatch.setattr(interface, "SCHED_MIN_ITEMS_PER_CU", 0)
+    q, k, v, dout = _inputs(*shape)
+    first = _run(q, k, v, dout, True)
+    _check(first, _reference(q, k, v, dout, True))
+    arms = {"two runs": _run(q, k, v, dout, True)}
+    envs.set_env("PRIMUS_TURBO_MLA_BWD_DS_SCRATCH_MB", "0")
+    try:
+        arms["one scratch and one kv head per chunk"] = _run(q, k, v, dout, True)
+    finally:
+        envs.set_env("PRIMUS_TURBO_MLA_BWD_DS_SCRATCH_MB", None)
+    if shape[4] > 1:  # a scratch per stream: the kv heads on the caller's stream and a side stream in turn
+        sides, side_stream = [], sched._side_stream
+
+        def two_streams(b, sq, skv, hq, hkv, *rest):
+            return [(1, 2, 2 * sched.ds_scratch_bytes(b, sq, skv, hq // hkv))]
+
+        def side(device, stream):
+            sides.append(side_stream(device, stream))
+            return sides[-1]
+
+        monkeypatch.setattr(interface, "_sched_plans", two_streams)
+        monkeypatch.setattr(sched, "_side_stream", side)
+        arms["one scratch and one kv head per chunk on two streams"] = _run(q, k, v, dout, True)
+        assert sides, "the chunks did not run on two streams"
+    for what, other in arms.items():
+        for name, a, b in zip(("out", "lse", "dq", "dk", "dv"), first, other):
+            assert torch.equal(a, b), f"{name} differs between {what}"
+    assert not sched._NO_ROOM, "no memory for a dS scratch: other plans or kernels ran instead"
+
+
+@needs_gfx1250
+@pytest.mark.parametrize("failing", ["scratch", "buffers", "tables"])
+def test_sched_backward_without_memory_matches_reference(monkeypatch, failing):
+    """On the card, a call the sched backward finds no memory for (here: every allocation of its scratch, of its own
+    buffers or of its item tables fails): the gradients of the per-tile kernels, against the fp32 reference and
+    against those kernels' own (bitwise but dQ, which the fused backward sums with atomics). The record is made at
+    the level the process held before the try: nothing of the failed backward is allocated any more."""
+    from primus_turbo.flydsl.attention.gfx1250 import interface
+
+    sched = interface._sched
+    log, tried, levels = _LogRecorder(), [], []
+
+    def no_memory(*args):
+        tried.append(failing)
+        raise torch.cuda.OutOfMemoryError(f"no memory for the {failing} (the test's)")
+
+    def at(fn):
+        def wrapped(device, *args):
+            levels.append(torch.cuda.memory_allocated(device))
+            return fn(device, *args)
+
+        return wrapped
+
+    owner, name = {
+        "scratch": (sched, "_alloc_scratch"),
+        "buffers": (sched, "_delta_launch"),
+        "tables": (sched._items, "item_table"),
+    }[failing]
+    monkeypatch.setattr(interface, "SCHED_MIN_ITEMS_PER_CU", 0)
+    monkeypatch.setattr(interface, "logger", log)
+    monkeypatch.setattr(sched, "logger", log)
+    monkeypatch.setattr(sched, "_NO_ROOM", {})
+    monkeypatch.setattr(sched, "_REFUSED", {})
+    monkeypatch.setattr(owner, name, no_memory)
+    monkeypatch.setattr(sched, "scratch_unavailable", at(sched.scratch_unavailable))
+    monkeypatch.setattr(sched, "no_memory", at(sched.no_memory))
+    q, k, v, dout = _inputs(*_SCHED_SHAPES["gqa4"])
+    got = _run(q, k, v, dout, True)
+    _check(got, _reference(q, k, v, dout, True))
+    assert tried and sched._NO_ROOM, "the sched backward was not tried"
+    assert any("as the kernels see the call" in msg for msg, _ in log.warnings)
+    assert len(levels) == 2 and levels[0] == levels[1], (
+        f"bytes allocated at the try and at the record: {levels}"
+    )
+    monkeypatch.setattr(interface, "BWD_SCHED", False)
+    for name, a, b in zip(("out", "lse", "dq", "dk", "dv"), got, _run(q, k, v, dout, True)):
+        if name == "dq":
+            assert compute_snr(a.float().cpu(), b.float().cpu()) > 70.0
+        else:
+            assert torch.equal(a, b), f"{name} differs from the per-tile kernels'"
+
+
+@needs_gfx1250
+def test_sched_backward_on_smaller_chunks_matches_the_whole_scratch(monkeypatch):
+    """On the card, the larger plan's scratch finds no memory once: the next plan runs (one kv head per chunk on two
+    streams), with the gradients of the backward on one scratch, bitwise."""
+    from primus_turbo.flydsl.attention.gfx1250 import interface
+
+    sched = interface._sched
+    monkeypatch.setattr(interface, "SCHED_MIN_ITEMS_PER_CU", 0)
+    monkeypatch.setattr(sched, "_NO_ROOM", {})
+    monkeypatch.setattr(sched, "_REFUSED", {})
+    q, k, v, dout = _inputs(*_SCHED_SHAPES["mha"])
+    whole = _run(q, k, v, dout, True)
+    asked, alloc = [], sched._alloc_scratch
+
+    def plans(b, sq, skv, hq, hkv, *rest):
+        per_head = sched.ds_scratch_bytes(b, sq, skv, hq // hkv)
+        return [(2, 2, 4 * per_head), (1, 2, 2 * per_head)]
+
+    def once_without(nbytes, device):
+        asked.append(nbytes)
+        if len(asked) == 1:
+            raise torch.cuda.OutOfMemoryError(f"no memory for {nbytes} bytes (the test's)")
+        return alloc(nbytes, device)
+
+    monkeypatch.setattr(interface, "_sched_plans", plans)
+    monkeypatch.setattr(sched, "_alloc_scratch", once_without)
+    got = _run(q, k, v, dout, True)
+    assert len(asked) == 2 and asked[0] == 2 * asked[1] and sched._NO_ROOM
+    for name, a, b in zip(("out", "lse", "dq", "dk", "dv"), whole, got):
+        assert torch.equal(a, b), f"{name} differs between one scratch and the smaller chunks"
+
+
+@needs_gfx1250
+@pytest.mark.deterministic
+def test_deterministic_backward_keeps_the_two_kernel_path(monkeypatch):
+    """A deterministic call of a shape the sched backward takes: the gradients of the two-kernel backward, bitwise."""
+    from primus_turbo.flydsl.attention.gfx1250 import interface
+
+    monkeypatch.setattr(interface, "SCHED_MIN_ITEMS_PER_CU", 0)
+    q, k, v, dout = _inputs(*_SCHED_SHAPES["gqa4"])
+    got = _run(q, k, v, dout, True, deterministic=True)
+    monkeypatch.setattr(interface, "BWD_SCHED", False)
+    for name, a, b in zip(
+        ("out", "lse", "dq", "dk", "dv"), got, _run(q, k, v, dout, True, deterministic=True)
+    ):
+        assert torch.equal(a, b), f"{name} differs from the two-kernel backward's"
+
+
 @needs_gfx1250
 @pytest.mark.skipif(
     os.environ.get("PRIMUS_TURBO_TEST_LARGE") != "1",
@@ -1233,6 +1914,9 @@ def test_model_training_shapes(shape, window_left):
     ref = _reference(*sub, True, window_left)
     out, lse, dq, dk, dv = got
     _check((out[:1, :, :g], lse[:1, :g], dq[:1, :, :g], dk[:1, :, :1], dv[:1, :, :1]), ref)
+    from primus_turbo.flydsl.attention.gfx1250 import interface
+
+    assert not interface._sched._NO_ROOM, "no memory for a dS scratch: other plans or kernels ran instead"
 
 
 @needs_gfx1250
@@ -1242,7 +1926,7 @@ def test_model_training_shapes(shape, window_left):
     reason="forward repeatability at seq 8192; set PRIMUS_TURBO_TEST_LARGE=1",
 )
 @pytest.mark.parametrize("causal", [True, False])
-def test_forward_repeats_bitwise_at_seq_8192(causal):
+def test_forward_repeats_bitwise_at_seq_8192(tile_kernels_forward, causal):
     """The forward is built in expert scheduling mode 2 (ENABLE_SCHED_MODE2 of
     flash_attn_fwd_kernel), under which the upstream kernel's notes report a rare failure at
     seq 8192, non-causal. 500 forwards of the Llama-3.1-8B training shape: every output finite
