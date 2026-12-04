@@ -44,29 +44,21 @@ KERNELS = {
 IMPLS = {
     "attention.mha.flydsl": "primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx1250_impl",
     "attention.mla.flydsl": "primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx1250_mla_impl",
-    "attention.mla.hipkittens": "primus_turbo.pytorch.kernels.attention.attention_hipkittens_gfx1250_mla_impl",
     "mega_moe.bf16": "primus_turbo.pytorch.kernels.fused_mega_moe.fused_mega_moe_gfx1250_impl",
     # the MegaMoE stages in MXFP8: the bf16 protocol with the MX quantizers and GEMMs in between
     "mega_moe.mxfp8": "primus_turbo.pytorch.kernels.fused_mega_moe.fused_mega_moe_gfx1250_fp8_impl",
 }
 
-# Tagged paths that are not Python modules of the package: sources and build products.
-SOURCES = (
-    "csrc/kernels/attention/hipkittens/gfx1250_mla",  # HipKittens kernels of the MLA backward
-    "primus_turbo/lib/hk_gfx1250_mla",  # their code objects (built, not tracked)
-)
+# Tagged paths that are not Python modules of the package (C++ / HIP sources under csrc/). None today.
+SOURCES = ()
 
 # Features other code may ask for (primus_turbo.capabilities): the kernel families and
 # implementation modules each one needs, by their names above; "<name>:<symbol>" also names a
-# symbol the module must define, and "files:<glob relative to primus_turbo/>" build products
-# of which at least one must be installed.
+# symbol the module must define.
 FEATURES = {
     "attention.flydsl.mha": ("attention.mha", "attention.mha.flydsl"),
     "attention.flydsl.mla": ("attention.mla", "attention.mla.flydsl"),
     "attention.flydsl.sparse_mla": ("attention.sparse_mla",),
-    # the implementation and its code objects, which only a gfx1250 build produces (the
-    # implementation still checks each one's pin when it loads it)
-    "attention.hipkittens.mla": ("attention.mla.hipkittens", "files:lib/hk_gfx1250_mla/*.hsaco"),
     "mega_moe.bf16": ("mega_moe", "mega_moe.bf16"),
     # gemm_fp8 / grouped_gemm_fp8 / grouped_mlp_fp8 in MXFP8: the GEMMs, their configs and the quantizers
     "gemm.flydsl.mxfp8": ("gemm.mxfp8", "gemm.mxfp8.configs", "quantization.mxfp8"),

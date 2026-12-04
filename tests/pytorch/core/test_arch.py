@@ -63,8 +63,7 @@ def test_every_listed_module_is_in_the_package():
     for feature, needs in gfx1250.FEATURES.items():
         assert needs, feature
         for need in needs:
-            if not need.startswith("files:"):  # build products: there only in a build for that architecture
-                assert need.partition(":")[0] in {**gfx1250.KERNELS, **gfx1250.IMPLS}, (feature, need)
+            assert need.partition(":")[0] in {**gfx1250.KERNELS, **gfx1250.IMPLS}, (feature, need)
         assert arch.needs_of(feature, "gfx1250"), feature
 
 
@@ -84,11 +83,8 @@ def test_has():
     assert not capabilities.has("no.such.feature", arch="gfx1250")
     table = capabilities.features("gfx1250")
     assert set(table) == set(gfx1250.FEATURES)
-    # every feature whose modules are part of the source is there; one that also needs build products
-    # (the HipKittens code objects) is there exactly when they were built
-    for feature, answer in table.items():
-        files = [n for n in gfx1250.FEATURES[feature] if n.startswith("files:")]
-        assert answer == all(any(_PKG_DIR.glob(n[len("files:") :])) for n in files), feature
+    # the modules of every feature are part of the source
+    assert all(table.values()), table
     assert capabilities.features("gfx000") == {}
 
 

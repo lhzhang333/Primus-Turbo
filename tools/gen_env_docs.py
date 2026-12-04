@@ -60,17 +60,6 @@ BUILD_VARIABLES = (
         "on gfx1250.",
     ),
     (
-        "PRIMUS_TURBO_BUILD_HK_MLA",
-        "on",
-        "On a gfx1250 build, build the HipKittens MLA backward code objects. `0`, `false`, `off` "
-        "or empty skip them, and the MLA backward stays on FlyDSL.",
-    ),
-    (
-        "PRIMUS_TURBO_HK_CXX",
-        "`amdclang++` from `PATH`, `ROCM_PATH`, `ROCM_HOME` or `/opt/rocm`",
-        "Compiler for the HipKittens gfx1250 MLA code objects.",
-    ),
-    (
         "MAX_JOBS",
         "ninja's worker count; 64 jobs per HIP compile",
         "Number of ninja workers, and of parallel jobs within each HIP compile (`-parallel-jobs`).",

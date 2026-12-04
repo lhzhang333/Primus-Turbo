@@ -12,7 +12,7 @@ The kernels are compiled into ``primus_turbo.pytorch._C`` from ``csrc/kernels/at
 ``torch.ops.primus_turbo_cpp_extension.hk_attn_*``. Their sources carry the ``_gfx950`` suffix, so the build leaves them
 out unless gfx950 is among the offload archs, and each body is guarded on ``__gfx950__``. This module checks the
 envelope they admit (``hipkittens_attn_supported_impl``), pads the sequence axes to their tiles and owns every workspace
-allocation. The gfx1250 (MI455X) MLA backward on HipKittens kernels is ``attention_hipkittens_gfx1250_mla_impl``.
+allocation.
 """
 
 import functools

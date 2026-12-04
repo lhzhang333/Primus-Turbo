@@ -94,17 +94,13 @@ def module_file(module: str) -> Optional[Path]:
 
 
 def needs_of(feature: str, arch: Optional[str]) -> tuple:
-    """What a feature needs on ``arch``: modules (``"<module>"`` or ``"<module>:<symbol>"``) and, for
-    build products, ``"files:<glob relative to the package>"``. ``()`` when the architecture's
-    manifest does not list the feature (or there is no manifest)."""
+    """What a feature needs on ``arch``: modules, as ``"<module>"`` or ``"<module>:<symbol>"``. ``()``
+    when the architecture's manifest does not list the feature (or there is no manifest)."""
     m = manifest(arch)
     if m is None:
         return ()
     out = []
     for need in m.FEATURES.get(feature, ()):
-        if need.startswith("files:"):
-            out.append(need)
-            continue
         name, _, symbol = need.partition(":")
         # a name the manifest does not define stays as it is and is then simply not present
         module = m.KERNELS.get(name) or m.IMPLS.get(name) or name
@@ -114,8 +110,6 @@ def needs_of(feature: str, arch: Optional[str]) -> tuple:
 
 def present(need: str) -> bool:
     """Whether one entry of ``needs_of`` is in this install. Not an import."""
-    if need.startswith("files:"):
-        return any(_PKG_DIR.glob(need[len("files:") :]))
     return module_file(need) is not None
 
 
@@ -125,9 +119,8 @@ def has(feature: str, arch: Optional[str] = None) -> bool:
     False for a feature or an architecture no manifest lists (to a caller written for a newer
     Primus-Turbo, a name this version does not know is a feature it does not have; ``features``
     gives the names it knows), and, with ``arch`` left out, when there is no ROCm device to ask.
-    With ``arch`` given nothing is imported to answer: a feature is available when what its
-    manifest names (module files, and for build products at least one matching file) is in the
-    installed package.
+    With ``arch`` given nothing is imported to answer: a feature is available when the module
+    files its manifest names are in the installed package.
     """
     needs = needs_of(feature, arch if arch else device_arch())
     return bool(needs) and all(present(n) for n in needs)

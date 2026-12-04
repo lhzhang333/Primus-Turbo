@@ -106,7 +106,7 @@ build filters by). Product names (`MI455X`) and other aliases (`w32`) are not us
 | FlyDSL kernel file | `<op>_<dtype>_<role>_<arch>.py` | `flydsl/grouped_gemm/grouped_gemm_bf16_kernel_gfx1250.py` |
 | FlyDSL kernel package (several files) | `<op>/<arch>[_<variant>]/` | `flydsl/attention/gfx1250_mla/`, `flydsl/mega/gfx1250/` |
 | PyTorch frontend | `<op>_<backend>_<arch>[_<variant>]_impl.py` | `attention_flydsl_gfx1250_mla_impl.py` |
-| C++ / HIP sources | `<name>_<arch>.cu`, or a tagged directory | `hk_attn_fwd_d128_gfx950.cu`, `hipkittens/gfx1250_mla/` |
+| C++ / HIP sources | `<name>_<arch>.cu` | `hk_attn_fwd_d128_gfx950.cu` |
 | Tests, benchmarks | the tag anywhere in the file name | `test_mega_bf16_gfx1250_gemm.py` |
 
 * **Register it in the architecture's manifest.** `primus_turbo/arch/<arch>.py` lists the

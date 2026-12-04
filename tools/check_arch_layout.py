@@ -12,8 +12,7 @@ Usage: ``python tools/check_arch_layout.py [--list]`` from anywhere in the repos
 For every architecture that has a manifest:
 
   * everything the manifest lists exists: the modules of ``KERNELS`` and ``IMPLS``, the paths of
-    ``SOURCES`` (build products under ``primus_turbo/lib`` excepted), and every name and symbol
-    ``FEATURES`` refers to;
+    ``SOURCES``, and every name and symbol ``FEATURES`` refers to;
   * every tracked path under ``primus_turbo/`` and ``csrc/`` whose name carries the architecture's
     tag is listed: the tag is a whole segment of a file or directory name, segments being
     separated by ``_`` or ``.`` (``attention/gfx1250_mla/``, ``grouped_gemm_bf16_kernel_gfx1250.py``);
@@ -156,13 +155,11 @@ def claims(manifest) -> tuple[list[str], list[str]]:
             else:
                 prefixes.append(found[0] + ("/" if found[1] else ""))
     for source in manifest.SOURCES:
-        if not (REPO_ROOT / source).exists() and not source.startswith(BUILD_PRODUCTS):
+        if not (REPO_ROOT / source).exists():
             errors.append(f"SOURCES: no path {source}")
         prefixes.append(source.rstrip("/") + "/")
     for feature, needs in manifest.FEATURES.items():
         for need in needs:
-            if need.startswith("files:"):  # build products: not in the source tree
-                continue
             name, _, symbol = need.partition(":")
             module = manifest.KERNELS.get(name) or manifest.IMPLS.get(name)
             if module is None:
