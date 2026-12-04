@@ -18,6 +18,7 @@ from primus_turbo.flydsl.rope.rope_kernel import (
     flydsl_qkv_rope_backward,
     flydsl_qkv_rope_forward,
 )
+from primus_turbo.pytorch.core.utils import is_gfx1250
 
 
 def rope_shape_error(qkv, q_freqs, k_freqs, qkv_split_arg_list) -> str | None:
@@ -45,6 +46,21 @@ def rope_shape_error(qkv, q_freqs, k_freqs, qkv_split_arg_list) -> str | None:
     return None
 
 
+def _gfx1250_kernels(data: torch.Tensor, q_size: int, q_freqs: torch.Tensor, k_freqs: torch.Tensor):
+    """The gfx1250 kernel pair (cos / sin from a host-side table, one launch per direction) when it takes this
+    call, else None: the generic kernels run. ``data`` is the packed QKV (forward) or dk (backward): ``[S, B, NG,
+    ...]`` on the device the kernels run on, which must also hold both angle tensors."""
+    one_device = q_freqs.device == data.device and k_freqs.device == data.device
+    if not (data.is_cuda and one_device and is_gfx1250()):
+        return None
+    from primus_turbo.flydsl.rope import rope_kernel_gfx1250
+
+    S, B, NG = data.shape[:3]
+    if not rope_kernel_gfx1250.supports(S, B, NG, q_size // ROPE_HEAD_DIM, q_freqs, k_freqs):
+        return None
+    return rope_kernel_gfx1250
+
+
 def rope_fwd_impl(
     qkv: torch.Tensor,
     q_freqs: torch.Tensor,
@@ -55,6 +71,9 @@ def rope_fwd_impl(
     why = rope_shape_error(qkv, q_freqs, k_freqs, qkv_split_arg_list)
     if why is not None:
         raise ValueError(f"fused_qkv_rope: unsupported input ({why})")
+    gfx1250 = _gfx1250_kernels(qkv, qkv_split_arg_list[0], q_freqs, k_freqs)
+    if gfx1250 is not None:
+        return gfx1250.qkv_rope_forward_gfx1250(qkv, q_freqs, k_freqs, qkv_split_arg_list)
     return flydsl_qkv_rope_forward(qkv, q_freqs, k_freqs, qkv_split_arg_list)
 
 
@@ -67,6 +86,8 @@ def rope_bwd_impl(
     qkv_split_arg_list: Sequence[int],
 ) -> torch.Tensor:
     """Packed dQKV for :func:`rope_fwd_impl`: the forward rotation transposed."""
-    return flydsl_qkv_rope_backward(
-        dq.contiguous(), dk.contiguous(), dv.contiguous(), q_freqs, k_freqs, qkv_split_arg_list
-    )
+    dq, dk, dv = dq.contiguous(), dk.contiguous(), dv.contiguous()
+    gfx1250 = _gfx1250_kernels(dk, qkv_split_arg_list[0], q_freqs, k_freqs)
+    if gfx1250 is not None:
+        return gfx1250.qkv_rope_backward_gfx1250(dq, dk, dv, q_freqs, k_freqs, qkv_split_arg_list)
+    return flydsl_qkv_rope_backward(dq, dk, dv, q_freqs, k_freqs, qkv_split_arg_list)

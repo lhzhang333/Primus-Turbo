@@ -8,8 +8,12 @@ import pytest
 import torch
 
 from primus_turbo.flydsl.rope.rope_kernel import ROPE_HEAD_DIM as _D
+from primus_turbo.pytorch.core.utils import is_gfx1250
 from primus_turbo.pytorch.ops.rope import fused_qkv_rope
 from tests.pytorch.test_utils import get_tolerances
+
+# fused_qkv_rope runs on gfx1250 on its own kernels (primus_turbo/flydsl/rope/rope_kernel_gfx1250.py).
+pytestmark = pytest.mark.gfx1250
 
 
 def _rope_ref(x: torch.Tensor, angles: torch.Tensor) -> torch.Tensor:
@@ -84,6 +88,101 @@ def test_fused_qkv_rope_backward(S, B, n_q_heads):
     torch.autograd.backward([q_ref, k_ref, v_ref], [gq.float(), gk.float(), gv.float()])
 
     torch.testing.assert_close(qkv.grad, qkv_ref.grad.to(qkv.dtype), **get_tolerances(torch.bfloat16))
+
+
+def _grouped_inputs(S, B, groups, q_per_group, seed=0, device="cuda"):
+    """Packed QKV with several KV groups per row (GQA) and one rotary table, as Megatron passes it for q and k."""
+    gen = torch.Generator(device=device).manual_seed(seed)
+    qkv = torch.randn(S, B, groups, (q_per_group + 2) * _D, generator=gen, device=device).bfloat16()
+    freqs = torch.randn(S, 1, 1, _D, generator=gen, device=device, dtype=torch.float32)
+    return qkv, freqs, [q_per_group * _D, _D, _D]
+
+
+@pytest.mark.parametrize("S,B,groups,q_per_group", [(8, 4, 8, 4), (4, 3, 2, 3), (8, 2, 9, 1)])
+def test_fused_qkv_rope_groups(S, B, groups, q_per_group):
+    qkv, freqs, split = _grouped_inputs(S, B, groups, q_per_group)
+    qkv = qkv.requires_grad_()
+    qkv_ref = qkv.detach().clone().requires_grad_()
+    out = fused_qkv_rope(qkv, freqs, freqs, split)
+    ref = _split_ref(qkv_ref, freqs, freqs, split)
+    tol = get_tolerances(torch.bfloat16)
+    torch.testing.assert_close(out[0], ref[0], **tol)
+    torch.testing.assert_close(out[1], ref[1], **tol)
+    torch.testing.assert_close(out[2], ref[2], rtol=0, atol=0)
+
+    gen = torch.Generator(device="cuda").manual_seed(7)
+    grads = [torch.randn(t.shape, generator=gen, device="cuda", dtype=torch.float32).bfloat16() for t in out]
+    torch.autograd.backward(out, grads)
+    torch.autograd.backward(ref, [g.float() for g in grads])
+    torch.testing.assert_close(qkv.grad, qkv_ref.grad.to(qkv.dtype), **tol)
+
+
+def test_fused_qkv_rope_follows_the_table():
+    """Every layer passes the same rotary table; when its angles change in place the outputs follow."""
+    qkv, freqs, split = _grouped_inputs(8, 4, 2, 4, seed=3)
+    for _ in range(2):
+        fused_qkv_rope(qkv, freqs, freqs, split)
+    freqs.add_(0.5)
+    q, k, _ = fused_qkv_rope(qkv, freqs, freqs, split)
+    q_ref, k_ref, _ = _split_ref(qkv, freqs, freqs, split)
+    tol = get_tolerances(torch.bfloat16)
+    torch.testing.assert_close(q, q_ref, **tol)
+    torch.testing.assert_close(k, k_ref, **tol)
+
+
+_GFX1250_ONLY = pytest.mark.skipif(
+    not (torch.cuda.is_available() and is_gfx1250()), reason="the cos / sin table is the gfx1250 kernels'"
+)
+
+
+@_GFX1250_ONLY
+def test_fused_qkv_rope_under_a_cuda_graph():
+    """A graph captured after an eager call (which cached the cos / sin table) follows the inputs and the rotary
+    table of its replay: the table is made again inside the graph."""
+    qkv, freqs, split = _grouped_inputs(8, 4, 2, 4, seed=5)
+    fused_qkv_rope(qkv, freqs, freqs, split)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        q, k, v = fused_qkv_rope(qkv, freqs, freqs, split)
+    qkv.mul_(-0.5)
+    freqs.add_(0.5)
+    graph.replay()
+    torch.cuda.synchronize()
+    q_ref, k_ref, v_ref = _split_ref(qkv, freqs, freqs, split)
+    tol = get_tolerances(torch.bfloat16)
+    torch.testing.assert_close(q, q_ref, **tol)
+    torch.testing.assert_close(k, k_ref, **tol)
+    torch.testing.assert_close(v, v_ref, rtol=0, atol=0)
+
+
+@_GFX1250_ONLY
+def test_fused_qkv_rope_with_inference_tensors():
+    """A rotary table made under ``torch.inference_mode()`` has no version counter (Megatron's inference caches
+    such a table): the op takes it and follows an in-place change of it."""
+    tol = get_tolerances(torch.bfloat16)
+    with torch.inference_mode():
+        qkv, freqs, split = _grouped_inputs(8, 4, 2, 4, seed=7)
+        for _ in range(2):
+            q, k, v = fused_qkv_rope(qkv, freqs, freqs, split)
+            q_ref, k_ref, v_ref = _split_ref(qkv, freqs, freqs, split)
+            torch.testing.assert_close(q, q_ref, **tol)
+            torch.testing.assert_close(k, k_ref, **tol)
+            torch.testing.assert_close(v, v_ref, rtol=0, atol=0)
+            freqs.add_(0.5)
+
+
+@_GFX1250_ONLY
+def test_gfx1250_kernels_leave_other_calls_to_the_generic_ones():
+    from primus_turbo.flydsl.rope import rope_kernel_gfx1250
+    from primus_turbo.pytorch.kernels.rope.rope_impl import _gfx1250_kernels
+
+    qkv, freqs, split = _grouped_inputs(8, 4, 8, 4)
+    assert _gfx1250_kernels(qkv, split[0], freqs, freqs) is rope_kernel_gfx1250
+    assert _gfx1250_kernels(qkv, split[0], freqs, freqs.cpu()) is None  # an angle tensor on another device
+    assert _gfx1250_kernels(qkv[:0], split[0], freqs[:0], freqs[:0]) is None  # nothing to move
+    wide = torch.empty(8, 4, 40, 3 * _D, device="cuda", dtype=torch.bfloat16)  # 15 slot groups per row
+    assert rope_kernel_gfx1250.unit_count(40, 1) == 15
+    assert _gfx1250_kernels(wide, _D, freqs, freqs) is None
 
 
 @pytest.mark.parametrize(

@@ -33,6 +33,8 @@ KERNELS = {
     "gemm.mxfp8.configs": "primus_turbo.flydsl.gemm.gemm_mxfp8_gfx1250_configs",
     # MXFP8 quantizers: the operands of the MX GEMMs, and MegaMoE's wire format
     "quantization.mxfp8": "primus_turbo.flydsl.quantization.mxfp8_quant_gfx1250",
+    # fused QKV RoPE (head dim 128): one launch per direction on a cached cos / sin table
+    "rope.qkv": "primus_turbo.flydsl.rope.rope_kernel_gfx1250",
     # MegaMoE: dispatch + GEMM + combine in fused kernels (shared infrastructure and bf16/)
     "mega_moe": "primus_turbo.flydsl.mega.gfx1250",
     # FlyDSL intranode DeepEP (V2). One source for every architecture, parameterized by
