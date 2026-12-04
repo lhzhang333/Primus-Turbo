@@ -13,8 +13,7 @@
 
 """dK / dV of the gfx1250 MLA attention backward over 192-row kv blocks, plus the dS^T scratch (k_dkdv).
 
-The FlyDSL form of the HipKittens kernel k_dkdv96ds (csrc/kernels/attention/hipkittens/gfx1250_mla) with two of its
-96-row kv blocks per item and persistent workgroups: block 128 = 4 waves (one per SIMD), at most one workgroup per CU
+Persistent workgroups: block 128 = 4 waves (one per SIMD), at most one workgroup per CU
 (grid = min(CUs, items)). An item is one 192-row kv block of one (batch, head) of the launch (the host launches the
 heads in chunks to bound the scratch): kv rows [192 bid, 192 bid + 192), wave w owning the 48 rows from 192 bid +
 48 w (NKV 3 sub-tiles of 16). Workgroup g runs the items of its own list back to back; the host makes the lists and
@@ -30,15 +29,15 @@ stream of 96-row blocks). K / V of the wave's rows stay in registers (the S / dP
 per-wave LDS staging area first); dV / dK accumulate in registers and leave through per-wave row-major images in
 the wave's LDS image area (whole-line global stores).
 
-The work is generated code (bwd_dkdv_sched: the HipKittens generator's software-pipelined schedule of a tile, with
-this kernel's numerics, around it the item loop: one inline asm statement on a static plan of VGPRs
+The work is generated code (bwd_dkdv_sched: the software-pipelined schedule of a tile with this kernel's numerics,
+around it the item loop: one inline asm statement on a static plan of VGPRs
 v[bwd_dkdv_sched.BASE:1024] and of the SGPRs). This file computes its operands, all VGPRs pinned below
 bwd_dkdv_sched.BASE: the lane-dependent address parts, and a pool VGPR whose lanes hold the per-workgroup scalars
 (the generated code owns every SGPR LLVM allocates, so nothing can reach it in one; nothing of this file's code is
 live across it).
 
-Every bf16 dS^T tile the kernel feeds its dK WMMA is also stored into the dS scratch (the HipKittens dslayout.h,
-version 2; bwd_dkdv_items has its index math): one region per (batch, q head) of the launch, inside it the kv16 rows
+Every bf16 dS^T tile the kernel feeds its dK WMMA is also stored into the dS scratch (bwd_dq_kernel defines its
+layout, bwd_dkdv_items has its index math): one region per (batch, q head) of the launch, inside it the kv16 rows
 in order, row kt holding the q pairs from qp_first(kt) = max(0, kt // 2 - (Skv - Sq) // 32) on as 1 KiB blocks
 [16 kv][32 q] in the dK operand's chunk order, with the softmax scale inside dS. k_dqds reads it back for dQ = dS K.
 

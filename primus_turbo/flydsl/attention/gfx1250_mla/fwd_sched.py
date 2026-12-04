@@ -12,8 +12,7 @@
 ###############################################################################
 
 """The generated regions of the gfx1250 MLA forward (fwd_kernel): one wave's tile math as straight-line schedules
-on a static plan of the VGPRs v[BASE:1024] (Layout), each region one inline asm statement (region_asm). Ported from
-the HipKittens MLA forward generator.
+on a static plan of the VGPRs v[BASE:1024] (Layout), each region one inline asm statement (region_asm).
 
   INIT      a block's state: m, d, O, (c, c), the Q fragments of the wave's four q tiles (resident for the block)
             and the state that makes the first prefix a no-op (for a block whose tile 0 is a diagonal tile)

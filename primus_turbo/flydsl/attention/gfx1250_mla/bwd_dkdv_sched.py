@@ -11,10 +11,9 @@
 # not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
-"""Generated code of k_dkdv's 48-row waves (bwd_dkdv_kernel, 192-row kv blocks, persistent workgroups): the
-software-pipelined WMMA / LDS / softmax schedule of the HipKittens MLA backward generator with the FlyDSL backward's
-numerics, as one inline asm statement (MAIN: the whole body of a workgroup) on a static register plan of VGPRs
-v[BASE:1024] and of the SGPRs.
+"""Generated code of k_dkdv's 48-row waves (bwd_dkdv_kernel, 192-row kv blocks, persistent workgroups): a
+software-pipelined WMMA / LDS / softmax schedule with that kernel's numerics, as one inline asm statement (MAIN: the
+whole body of a workgroup) on a static register plan of VGPRs v[BASE:1024] and of the SGPRs.
 Standard library only (no FlyDSL): the kernel turns the region into one inline asm statement (region_asm).
 
   once     wave 0: the code itself as data, into L2 (region_warm); the per-workgroup scalars out of the pool
@@ -71,9 +70,7 @@ HH_REG = HH_OFF + (DEPTH - 1) * STAGE_B + QOFF + 16 * XK >= 1 << 16
 assert DEPTH * STAGE_B <= HH_OFF, "the hh0 halves end below the hh1 halves"
 assert (DEPTH - 1) * STAGE_B + QOFF + 16 * XK < 1 << 16, "a stage offset must fit the DS immediate"
 _H1 = {"lq": 0, "lv": 1, "ltv": 2, "ltk": 3}
-DS_ST_B = (
-    512  # dS^T stores (dslayout v2): dwords 4..7 of a dS operand (queries 16..31) go 512 B after dwords 0..3
-)
+DS_ST_B = 512  # dS^T stores (layout: bwd_dq_kernel): dwords 4..7 of a dS operand (queries 16..31) go 512 B after dwords 0..3
 NEG = "0xff61b1e6"  # fp32 -3e38: a masked logit, exp2 -> +0
 FINAL_LAG = 8  # FINAL: a global store trails its readback load by this many loads
 # k-steps of S whose hh0 Q operands a tile loads itself, at its start, not the previous tile at its end: their
@@ -861,7 +858,7 @@ def step_nodes(L, ops, masked, stage, scal):
     for d in range(10, NDO_QK):
         q_t_loads(d)
     # the dS^T stores of tile k; in a masked tile a block without an attended entry goes to an out-of-range voffset
-    # (dropped: dslayout does not store it). The softmax tail first: (the masked tile's voffsets,) SOFT_TAIL dummy
+    # (dropped: the dS scratch does not store it). The softmax tail first: (the masked tile's voffsets,) SOFT_TAIL dummy
     # VALUs behind the last softmax instruction and one va_vdst(SOFT_TAIL) wait: every VALU before the dummies then
     # counts as written, so the dS^T stores (they read the softmax's results) and hh1's NL / ND loads (they overwrite
     # its constants) need no va_vdst(0), which drained the WMMA pipe once per tile

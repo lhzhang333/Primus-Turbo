@@ -11,8 +11,8 @@
 # not the MIT license that covers the rest of Primus-Turbo (see LICENSE).
 ###############################################################################
 
-"""The gfx1250 assembly model behind the generated code of the MLA kernels (fwd_sched, bwd_dkdv_sched; ported from
-the HipKittens generators). Standard library only.
+"""The gfx1250 assembly model behind the generated code of the MLA kernels (fwd_sched, bwd_dkdv_sched). Standard
+library only.
 
 A generator hands over the real instructions of a straight-line block in their final order; ``emit_block`` adds the
 lines that order implies in expert scheduling mode, as LLVM would:

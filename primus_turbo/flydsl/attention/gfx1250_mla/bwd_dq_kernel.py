@@ -13,14 +13,20 @@
 
 """gfx1250 MLA backward dQ from a dS scratch: dQ = dS K, S and dP are not recomputed.
 
-dS is the scratch the dK / dV kernel writes (bf16, softmax scale included, packed causal), in the layout of
-``csrc/kernels/attention/hipkittens/gfx1250_mla/include/dslayout.h`` (version 2):
+dS is the scratch the dK / dV kernel (k_dkdv) writes and this kernel reads. Its layout:
+  * values: dS[q][kv] = bf16(scale * P[q][kv] * (dP[q][kv] - delta[q])), P = exp(scale * S - lse), S = Q K^T,
+    dP = dO V^T (the softmax scale is inside dS), and exactly +-0 where the causal mask removes the entry
+    (kv > q + Skv - Sq: bottom-right);
   * one region per (batch, q head) of the launch, bh = bat * HC + qh - H0, regions back to back,
     ``bwd_dkdv_items.ds_blocks_per_head`` blocks each;
   * inside a region the kv16 rows kt = 0 .. Skv / 16 - 1 in order; row kt holds the q pairs (32 queries)
-    qp = qp_first(kt) .. Sq / 32 - 1, qp_first(kt) = causal ? max(0, kt // 2 - (Skv - Sq) // 32) : 0;
-  * a block is a [16 kv][32 q] bf16 tile, 1 KiB: chunk (kv, c) = queries [8 c, 8 c + 8) of kv row kv at block byte
-    (c // 2) * 512 + ((c % 2) * 16 + kv) * 16; masked entries hold +-0.
+    qp = qp_first(kt) .. Sq / 32 - 1, qp_first(kt) = causal ? max(0, kt // 2 - (Skv - Sq) // 32) : 0 (packed causal:
+    the leading q pairs of a row are masked for all 16 of its kv rows and are not stored; no row is empty);
+  * a block is a [16 kv][32 q] bf16 tile, 1 KiB, in the order of the writer's dK operand: chunk (kv, c) = queries
+    [8 c, 8 c + 8) of kv row kv at block byte (c // 2) * 512 + ((c % 2) * 16 + kv) * 16, element (kv, q) at
+    chunk(kv, q // 8) + (q % 8) * 2. A writer lane (kv row lane % 16, half h = lane // 16) holds chunks (kv, h) and
+    (kv, h + 2) in its dK operand and stores them at lane * 16 and 512 + lane * 16: two whole 512-B stores per
+    block, no exchange between lanes.
 
 k_dqds: grid (HG, ntile + nhead, B * HC / HG) over the q heads [H0, H0 + HC) (the host launches the heads in
 chunks to bound the scratch), block 128 = 4 waves (one per SIMD, one workgroup per CU).
@@ -41,8 +47,7 @@ the op of unit u + 3 goes into the freed stages. Fully masked q pairs are never 
 wave-uniform branch skips their WMMAs (exact: they would add +-0). dQ leaves through per-wave row-major LDS images
 as whole 128-B lines.
 
-The arithmetic is that of the HipKittens ``k_dqds_c``: every accumulator chains its kv32 rows in ascending order
-from +0, so dQ is bitwise that kernel's on the same dS.
+Every accumulator chains its kv32 rows in ascending order from +0.
 """
 
 import flydsl.compiler as flyc

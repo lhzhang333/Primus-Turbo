@@ -24,7 +24,7 @@ The table holds, per workgroup, per list slot and per wave, ROW_DW int32 words: 
 the kernel's generated code uses it (bwd_dkdv_sched.ROW), tensor addresses as byte offsets from the tensor's base (the
 kernel adds the base). A list ends with a row of zeros. The table depends on the shape only and is cached per device.
 
-The dS^T scratch the kernel fills (the HipKittens dslayout.h, version 2) is indexed here too: one region per (batch,
+The dS^T scratch the kernel fills (layout: bwd_dq_kernel) is indexed here too: one region per (batch,
 q head) of the launch, inside it the kv16 rows in order, row kt holding the q pairs from max(0, kt // 2 -
 (seqlen_kv - seqlen_q) // 32) on as blocks of DSL_BLK_B bytes.
 """
