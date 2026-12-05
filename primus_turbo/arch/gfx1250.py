@@ -17,7 +17,7 @@ PRODUCTS = ("MI455X",)
 
 # FlyDSL kernel packages and modules, by kernel family.
 KERNELS = {
-    # dense multi-head / grouped-query attention, bf16, head dim 128 or 64, causal sliding window
+    # dense multi-head / grouped-query attention, bf16, head dim 128 or 64, causal sliding window, attention sink
     "attention.mha": "primus_turbo.flydsl.attention.gfx1250",
     # multi-head latent attention at the DeepSeek-V3 head dims (qk 192, v 128)
     "attention.mla": "primus_turbo.flydsl.attention.gfx1250_mla",
@@ -64,6 +64,11 @@ SOURCES = (
 # of which at least one must be installed.
 FEATURES = {
     "attention.flydsl.mha": ("attention.mha", "attention.mha.flydsl"),
+    # the same kernels with an attention sink (one fp32 logit per q head in every softmax)
+    "attention.flydsl.mha.sink": (
+        "attention.mha",
+        "attention.mha.flydsl:flydsl_gfx1250_sink_unsupported_reason",
+    ),
     "attention.flydsl.mla": ("attention.mla", "attention.mla.flydsl"),
     "attention.flydsl.sparse_mla": ("attention.sparse_mla",),
     # the implementation and its code objects, which only a gfx1250 build produces (the

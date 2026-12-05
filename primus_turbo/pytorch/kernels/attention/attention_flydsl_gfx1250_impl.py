@@ -9,11 +9,13 @@
 bf16, head_dim 64 or 128, GQA (Hq / Hkv of 1, 2, 4, 8 or 16), Sq a multiple of 64 and Skv of
 32, q and k each at most 1 GiB, bottom-right causal (optionally with a sliding window on the
 left: flash-attn ``window_size=(window_left, 0)``, query i attends keys
-[i + Skv - Sq - window_left, i + Skv - Sq]) or full attention, no dropout / bias / alibi /
-sink; ``interface.unsupported_reason`` of the kernel package has the exact rules. The kernels
+[i + Skv - Sq - window_left, i + Skv - Sq]) or full attention, with or without an attention
+sink (fp32, one logit per q head), no dropout / bias / alibi; ``interface.unsupported_reason``
+of the kernel package has the exact rules. The kernels
 address BSHD. Contiguous SBHD storage (what Megatron passes) of batch > 1 is handed over without
 a copy, as [1, s, b * h, d]: a head's attention involves no other head, and q head b * Hq + h
-reads kv head (b * Hq + h) // (Hq / Hkv) = b * Hkv + h // (Hq / Hkv); any other byte order is
+reads kv head (b * Hq + h) // (Hq / Hkv) = b * Hkv + h // (Hq / Hkv) (and the sink logit of
+head h: the sink is repeated per batch); any other byte order is
 made contiguous first. Mirrors the ``attention_triton_impl`` layer -- dispatch and autograd
 wiring belong to the caller.
 
@@ -106,15 +108,34 @@ def flydsl_gfx1250_unsupported_reason(
     return _INTERFACE.unsupported_reason(q.shape, k.shape, v.shape, q.dtype, causal, window_left)
 
 
+def flydsl_gfx1250_sink_unsupported_reason(sink: Optional[torch.Tensor], q: torch.Tensor) -> Optional[str]:
+    """Why the gfx1250 kernels cannot take this attention sink with the [b, s, h, d]-shaped q, or
+    None (also for no sink): they read fp32 [Hq] logits, one per q head, on q's device."""
+    if sink is None:
+        return None
+    if sink.dtype != torch.float32 or tuple(sink.shape) != (q.shape[2],) or sink.device != q.device:
+        return (
+            f"sink must be float32 of shape ({q.shape[2]},), one logit per q head, on q's device, got "
+            f"{sink.dtype} {tuple(sink.shape)} on {sink.device}"
+        )
+    return None
+
+
 @_eager_custom_op("primus_turbo::flash_attn_flydsl_gfx1250_forward")
 def _forward(
-    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, softmax_scale: float, causal: bool, window_left: int
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    softmax_scale: float,
+    causal: bool,
+    window_left: int,
+    sink: Optional[torch.Tensor],
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return _interface().flash_attn_fwd(q, k, v, softmax_scale, causal, window_left)
+    return _interface().flash_attn_fwd(q, k, v, softmax_scale, causal, window_left, sink)
 
 
 @_forward.register_fake
-def _(q, k, v, softmax_scale, causal, window_left):
+def _(q, k, v, softmax_scale, causal, window_left, sink):
     b, sq, hq, _ = q.shape
     return q.new_empty((b, sq, hq, v.shape[-1])), q.new_empty((b, hq, sq), dtype=torch.float32)
 
@@ -131,49 +152,62 @@ def _backward(
     causal: bool,
     deterministic: bool,
     window_left: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    return _interface().flash_attn_bwd(
-        dout, q, k, v, out, lse, softmax_scale, causal, deterministic, window_left
+    sink: Optional[torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """(dq, dk, dv, dsink); dsink is empty without a sink (an op's outputs are a fixed list)."""
+    grads = _interface().flash_attn_bwd(
+        dout, q, k, v, out, lse, softmax_scale, causal, deterministic, window_left, sink
     )
+    return grads if sink is not None else (*grads, lse.new_empty((0,)))
 
 
 @_backward.register_fake
-def _(dout, q, k, v, out, lse, softmax_scale, causal, deterministic, window_left):
-    return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+def _(dout, q, k, v, out, lse, softmax_scale, causal, deterministic, window_left, sink):
+    dsink = lse.new_empty((0,) if sink is None else sink.shape)
+    return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v), dsink
 
 
 def _scale(softmax_scale: Optional[float], head_dim: int) -> float:
     return float(head_dim**-0.5 if softmax_scale is None else softmax_scale)
 
 
-def flash_attn_flydsl_gfx1250_forward_impl(q, k, v, softmax_scale=None, causal=True, window_left=-1):
+def flash_attn_flydsl_gfx1250_forward_impl(
+    q, k, v, softmax_scale=None, causal=True, window_left=-1, sink=None
+):
     """Returns (out [b, sq, hq, d], lse [b, hq, sq] fp32 natural log, saved).
 
     ``window_left >= 0`` (causal only) is the sliding window of flash-attn's
-    ``window_size=(window_left, 0)``. ``saved`` is the kernel-layout (q, k, v, out, lse) the
-    backward impl takes; out and lse are views of its last two (out a [b, s, h, d] view of SBHD
-    storage when the batch was folded into the heads).
+    ``window_size=(window_left, 0)``. ``sink``: None, or fp32 [hq] logits, one per q head, on
+    q's device; out and lse then include it. ``saved`` is the kernel-layout
+    (q, k, v, out, lse) the backward impl takes, with the kernel-layout sink behind them when
+    there is one; out and lse are views of its fourth and fifth (out a [b, s, h, d] view of
+    SBHD storage when the batch was folded into the heads).
     """
     b, sq, hq, d = q.shape
     # (b * hq is then a 16-bit dimension of the kernels' launch grids)
     fold = b > 1 and b * hq < 1 << 16 and q.transpose(0, 1).is_contiguous()
     qk, kk, vk = (_to_kernel_layout(t, fold) for t in (q, k, v))
-    out, lse = _forward(qk, kk, vk, _scale(softmax_scale, d), bool(causal), int(window_left))
-    return _from_kernel_layout(out, b), lse.view(b, hq, sq), (qk, kk, vk, out, lse)
+    if sink is not None:
+        # one logit per q head of the kernel's problem: folded head b * hq + h is head h
+        sink = sink.repeat(b) if fold else sink.contiguous()
+    out, lse = _forward(qk, kk, vk, _scale(softmax_scale, d), bool(causal), int(window_left), sink)
+    saved = (qk, kk, vk, out, lse) if sink is None else (qk, kk, vk, out, lse, sink)
+    return _from_kernel_layout(out, b), lse.view(b, hq, sq), saved
 
 
 def flash_attn_flydsl_gfx1250_backward_impl(
-    dout, q, k, v, out, lse, softmax_scale=None, causal=True, deterministic=False, window_left=-1
+    dout, q, k, v, out, lse, softmax_scale=None, causal=True, deterministic=False, window_left=-1, sink=None
 ):
-    """Returns (dq, dk, dv) shaped like the forward's q/k/v ([b, s, h, d]; dk/dv have k's head count).
+    """Returns (dq, dk, dv) shaped like the forward's q/k/v ([b, s, h, d]; dk/dv have k's head
+    count), and with a ``sink`` (dq, dk, dv, dsink), dsink fp32 [hq].
 
-    q/k/v/out/lse are the forward impl's ``saved``, and ``window_left`` the window it used; dout
-    is [b, sq, hq, d] in any byte order. Unless ``deterministic``, dq may be summed with fp32
-    atomics (not bitwise reproducible).
+    q/k/v/out/lse and ``sink`` are the forward impl's ``saved``, and ``window_left`` the window
+    it used; dout is [b, sq, hq, d] in any byte order. Unless ``deterministic``, dq may be summed
+    with fp32 atomics (not bitwise reproducible).
     """
     batch = dout.shape[0]
     fold = q.shape[0] != batch  # the forward folded the batch into the heads
-    grads = _backward(
+    dq, dk, dv, dsink = _backward(
         _to_kernel_layout(dout, fold),
         q,
         k,
@@ -184,5 +218,10 @@ def flash_attn_flydsl_gfx1250_backward_impl(
         bool(causal),
         bool(deterministic),
         int(window_left),
+        sink,
     )
-    return tuple(_from_kernel_layout(g, batch) for g in grads)
+    grads = tuple(_from_kernel_layout(g, batch) for g in (dq, dk, dv))
+    if sink is None:
+        return grads
+    # a folded problem has one sink entry per (batch, head)
+    return (*grads, dsink.view(batch, -1).sum(0) if fold else dsink)

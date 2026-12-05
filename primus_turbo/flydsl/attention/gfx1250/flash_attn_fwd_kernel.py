@@ -629,11 +629,13 @@ def _core_attention(
     windowed,  # compile-time: also mask keys left of each query's sliding window (needs causal)
     gqa_ratio,  # compile-time GQA group size = nheads_q // nheads_kv
     head_dim,  # compile-time qk == v head dim (HEAD_DIMS)
+    has_sink,  # compile-time: fold the attention sink (one fp32 logit per q head) into the softmax
     ptr_O,
     ptr_Q,
     ptr_K,
     ptr_V,
     ptr_LSE,
+    ptr_sink,  # fp32 [nheads_q] sink logits; read only when has_sink
     softmax_scale,
     stride_q_seq,
     stride_k_seq,
@@ -1076,6 +1078,35 @@ def _core_attention(
     # no cross-wave barrier needed. K/V/Q load via TDM (tensorcnt), so no async load is
     # inflight here. The O writer stages each q-tile and flushes the wave's R tiles
     # together on the last one.
+    # ---- Attention sink (compile-time ``has_sink``). The sink is one more logit per q head
+    # with no value row: l' = l + exp(sink - m), O = acc / l', LSE = m + ln(l'), on the scale
+    # of the scaled scores. It is folded once, here, into the final running state. The running
+    # max m is stale and can be far below the sink (BIG_NEG on a fully masked row), so the
+    # state first moves to M = max(m, sink): a = exp(m - M), b = exp(sink - M),
+    # l' = l a + b (>= 1 for a sink above BIG_NEG, so no zero guard) and O = acc (a / l'). A
+    # fully masked row gives O = 0 and LSE = sink, the softmax over the sink alone (only padding
+    # rows, which are never stored, are fully masked). Each lane reads the logit of its own
+    # q head (the lane pair (l, l^16) reads the same one); the resource is bounded by the last
+    # q head of this workgroup's kv head.
+    sink_m, sink_d, sink_a = [], [], []
+    if has_sink:
+        sink_rsrc = buffer_ops.create_buffer_resource(
+            ptr_sink, num_records_bytes=fx.Int64((kv_head + fx.Int32(1)) * fx.Int32(4 * gqa_ratio))
+        )
+        log2e = fx.Float32(LOG2E)
+        for qt in range(R):
+            m_run = fx.Float32(final[qt * _QS + 0])
+            d_run = fx.Float32(final[qt * _QS + 1])
+            sink = fx.Float32(
+                rocdl.raw_ptr_buffer_load(T.f32, sink_rsrc, q_head_idx[qt] * fx.Int32(4), fx.Int32(0))
+            )
+            m_top = fx.Float32(arith.maxnumf(m_run, sink))
+            a = fx.Float32(rocdl.exp2(T.f32, ((m_run - m_top) * log2e).ir_value()))
+            b = fx.Float32(rocdl.exp2(T.f32, ((sink - m_top) * log2e).ir_value()))
+            sink_m.append(m_top)
+            sink_d.append(d_run * a + b)
+            sink_a.append(a)
+
     o_mgr = OManager16bV3(
         v_hdim=v_hdim_w,
         gqa_ratio=gqa_ratio,
@@ -1097,8 +1128,11 @@ def _core_attention(
         # lane pair) to finish softmax. The O writer masks rows with seq >= q_len.
         d_final = fx.Float32(final[qt * _QS + 1])
         o_final = [fx.Vector(final[qt * _QS + 2 + dt]) for dt in range(d_tiles)]
-        # Fully-masked row (d_final==0): 1/0=inf, o_final=0, 0*inf=NaN -> guard to O=0.
-        inv = (d_final > fx.Float32(0.0)).select(fx.Float32(1.0) / d_final, fx.Float32(0.0))
+        if has_sink:
+            inv = sink_a[qt] / sink_d[qt]
+        else:
+            # Fully-masked row (d_final==0): 1/0=inf, o_final=0, 0*inf=NaN -> guard to O=0.
+            inv = (d_final > fx.Float32(0.0)).select(fx.Float32(1.0) / d_final, fx.Float32(0.0))
         inv_vec = fx.Vector.from_elements([inv], fx.Float32).broadcast_to(8)
         # No dependency cover is placed between the last PV WMMA and this multiply: the
         # upstream kernel's notes report that adding one made the rare mode-2 failure (see
@@ -1126,7 +1160,8 @@ def _core_attention(
 
     # ---- LSE store. LSE = m_final + ln(d_final) in the scaled-score domain
     # (softmax_scale is folded into Q, so S already carries it) -- matches
-    # torch.logsumexp(scale * Q @ K^T, dim=kv). Each query q = warp*R*16 + qt*16 + l%16
+    # torch.logsumexp(scale * Q @ K^T, dim=kv), with the sink logit among the terms when
+    # has_sink. Each query q = warp*R*16 + qt*16 + l%16
     # is held identically by the lane pair (l, l^16); store once from the khalf==0
     # lanes (and, under d-split, from the d part 0 waves), masked by seq < q_len.
     # buffer_store redirects mask-drops to byte 0x7FFFFFFF, so lse_rsrc is bounded.
@@ -1134,8 +1169,11 @@ def _core_attention(
     khalf0 = (lane_idx // fx.Int32(WMMA_M)) == fx.Int32(0)
     lse_rsrc = buffer_ops.create_buffer_resource(ptr_LSE, num_records_bytes=lse_num_records_bytes)
     for qt in range(R):
-        m_final = fx.Float32(final[qt * _QS + 0])
-        d_final = fx.Float32(final[qt * _QS + 1])
+        if has_sink:
+            m_final, d_final = sink_m[qt], sink_d[qt]
+        else:
+            m_final = fx.Float32(final[qt * _QS + 0])
+            d_final = fx.Float32(final[qt * _QS + 1])
         # fx.log2 lowers to the HW v_log_f32 (base-2), so scale by ln2 (= 1/LOG2E)
         # to get the natural log for LSE = m + ln(d).
         ln_d = fx.log2(d_final) * fx.Float32(1.0 / LOG2E)
@@ -1156,9 +1194,9 @@ def _core_attention(
 
 
 @functools.cache
-def _launcher(tiling: Tiling, causal: bool, gqa_ratio: int, head_dim: int, windowed: bool):
+def _launcher(tiling: Tiling, causal: bool, gqa_ratio: int, head_dim: int, windowed: bool, has_sink: bool):
     """The ``flyc.jit`` launcher of the forward kernel for one tiling, mask, GQA ratio, head
-    dim and window mode.
+    dim, window mode and sink mode.
 
     All of them are compile-time: the kernel and the launcher capture them in their closures,
     which puts them in flydsl's JIT cache key, and ``gqa_ratio`` lets the per-lane ``% / //``
@@ -1169,8 +1207,8 @@ def _launcher(tiling: Tiling, causal: bool, gqa_ratio: int, head_dim: int, windo
     assert head_dim in HEAD_DIMS, f"head_dim must be one of {HEAD_DIMS}, got {head_dim}"
     assert causal or not windowed, "the sliding window is defined against the causal mask"
 
-    # ptr_sink is unused, window_left is read only when windowed, and window_right is always
-    # 0 (the causal edge is the diagonal): the tuned kernel's signature is kept, since
+    # ptr_sink is read only when has_sink, window_left only when windowed, and window_right is
+    # always 0 (the causal edge is the diagonal): the tuned kernel's signature is kept, since
     # dropping or folding a kernel argument changes the generated code.
     @flyc.kernel(name=tiling.kernel_name, known_block_size=[tiling.block_size, 1, 1])
     def k_flash_attn_fwd(
@@ -1198,7 +1236,8 @@ def _launcher(tiling: Tiling, causal: bool, gqa_ratio: int, head_dim: int, windo
         seq_len_k: fx.Int32,
     ):
         """Batched BSHD: uniform sequence lengths, token base batch * seq_len (batch =
-        grid z). No per-call tensors besides q/k/v/o/lse, so the launch is CUDA-graph safe."""
+        grid z). No per-call tensors besides q/k/v/o/lse (and the sink), so the launch is
+        CUDA-graph safe."""
         batch = _lpt_block_id("z")
 
         # LSE is [B, nheads_q, seq_q]: base = batch*stride_lse_batch; every valid
@@ -1212,11 +1251,13 @@ def _launcher(tiling: Tiling, causal: bool, gqa_ratio: int, head_dim: int, windo
             "windowed": windowed,
             "gqa_ratio": gqa_ratio,
             "head_dim": head_dim,
+            "has_sink": has_sink,
             "ptr_O": ptr_O,
             "ptr_Q": ptr_Q,
             "ptr_K": ptr_K,
             "ptr_V": ptr_V,
             "ptr_LSE": ptr_LSE,
+            "ptr_sink": ptr_sink,
             "softmax_scale": softmax_scale,
             "stride_q_seq": stride_q_seq,
             "stride_k_seq": stride_k_seq,
@@ -1313,13 +1354,16 @@ def _launcher(tiling: Tiling, causal: bool, gqa_ratio: int, head_dim: int, windo
     return _launch
 
 
-def flash_attn_fwd(q, k, v, tiling=DEFAULT, *, softmax_scale, causal, window_left=-1):
+def flash_attn_fwd(q, k, v, tiling=DEFAULT, *, softmax_scale, causal, window_left=-1, sink=None):
     """Returns (o [B, Sq, Hq, D] bf16, lse [B, Hq, Sq] fp32, natural log).
 
     q [B, Sq, Hq, D] and k/v [B, Skv, Hkv, D]: contiguous bf16 tensors of a problem that
     ``interface.unsupported_reason`` accepts (the caller checks). ``causal`` is bottom-right;
     ``window_left >= 0`` (causal only) adds the sliding window's left edge: query i attends
     keys [i + Skv - Sq - window_left, i + Skv - Sq]. ``tiling`` is DEFAULT or SMALL_GRID.
+    ``sink``: None, or the contiguous fp32 [Hq] attention-sink logits on q's device (the caller
+    checks); every query of head h then has the extra logit ``sink[h]`` in its softmax, and
+    the returned lse includes it.
     """
     batch, seq_len_q, nheads_q, head_dim = q.shape
     seq_len_k, nheads_k = k.shape[1], k.shape[2]
@@ -1327,13 +1371,13 @@ def flash_attn_fwd(q, k, v, tiling=DEFAULT, *, softmax_scale, causal, window_lef
     out = torch.empty((batch, seq_len_q, nheads_q, head_dim), dtype=q.dtype, device=q.device)
     lse = torch.empty((batch, nheads_q, seq_len_q), dtype=torch.float32, device=q.device)
     _run_compiled(
-        _launcher(tiling, bool(causal), nheads_q // nheads_k, head_dim, windowed),
+        _launcher(tiling, bool(causal), nheads_q // nheads_k, head_dim, windowed, sink is not None),
         out,
         q,
         k,
         v,
         lse,
-        q,  # ptr_sink: unused
+        q if sink is None else sink,  # ptr_sink: read only by the sink kernels
         float(softmax_scale),
         q.stride(1),
         k.stride(1),

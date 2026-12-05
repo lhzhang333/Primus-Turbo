@@ -156,6 +156,13 @@ def test_gate_accepts_a_causal_sliding_window(monkeypatch, window_size):
 
 
 @needs_flydsl
+def test_gate_accepts_an_attention_sink(monkeypatch):
+    """fp32 [Hq], one logit per q head, on q's device (GPT-OSS: head dim 64, every other layer windowed)."""
+    q, k, v = _meta(8, 4096, 4096, 64, 8, 64)
+    assert _gate(monkeypatch, q, k, v, window_size=(128, 0), sink=torch.empty(64, device="meta")) is True
+
+
+@needs_flydsl
 @pytest.mark.parametrize(
     ("shape", "kwargs"),
     [
@@ -175,6 +182,8 @@ def test_gate_accepts_a_causal_sliding_window(monkeypatch, window_size):
         ((1, 256, 256, 4, 2), {"dropout_p": 0.1}),
         ((1, 256, 256, 4, 2), {"bias": torch.empty(1)}),
         ((1, 256, 256, 4, 2), {"alibi_slopes": torch.empty(4)}),
+        ((1, 256, 256, 4, 2), {"sink": torch.empty(4, dtype=torch.bfloat16, device="meta")}),
+        ((1, 256, 256, 4, 2), {"sink": torch.empty(1, 4, 1, device="meta")}),
         ((1, 256, 256, 4, 2), {"sink": torch.empty(4)}),
         ((1, 256, 256, 4, 2), {"window_size": (128, 64)}),
         ((1, 256, 256, 4, 2), {"window_size": (128, -1), "causal": False}),
@@ -199,7 +208,9 @@ def test_gate_accepts_a_causal_sliding_window(monkeypatch, window_size):
         "dropout",
         "bias",
         "alibi",
-        "sink",
+        "bf16_sink",
+        "sink_not_1d",
+        "sink_on_another_device",
         "window_on_the_right",
         "sliding_window_without_causal",
         "window_without_causal",
@@ -257,9 +268,9 @@ def test_pinned_flydsl_refuses_instead_of_falling_back(monkeypatch):
 
 
 def test_dense_dispatcher_key_tells_apart_what_decides_eligibility():
-    """The autotune cache key holds Skv, dropout, bias and alibi: FlyDSL and Triton refuse some
-    of these calls, so an entry tuned without them would replay a backend that cannot take the
-    call."""
+    """The autotune cache key holds Skv, dropout, bias, alibi and a sink's dtype, shape and device:
+    FlyDSL and Triton refuse some of these calls, so an entry tuned without them would replay a
+    backend that cannot take the call."""
     make_key = attention_impl.FlashAttnDenseDispatcher.make_key
     q, k, v = _meta(1, 256, 256, 4, 2)
     _, k_longer, v_longer = _meta(1, 256, 512, 4, 2)
@@ -274,29 +285,46 @@ def test_dense_dispatcher_key_tells_apart_what_decides_eligibility():
     }
     for name, change in changes.items():
         assert make_key(**{**base, **change}) != key, name
+    sinks = [torch.empty(4, device="meta"), torch.empty(4, dtype=torch.bfloat16, device="meta")]
+    sinks += [torch.empty(2, device="meta"), torch.empty(4)]  # another shape, another device than q's
+    keys = [key] + [make_key(**base, sink=sink) for sink in sinks]
+    assert len(set(keys)) == len(keys)
 
 
 @needs_flydsl
 @pytest.mark.parametrize(
-    ("layout", "batch", "fold", "window_size", "window_left"),
+    ("layout", "batch", "fold", "window_size", "window_left", "with_sink"),
     [
-        ("sbhd", 2, True, (-1, -1), -1),
-        ("sbhd", 1, False, (-1, -1), -1),
-        ("bshd", 2, False, (-1, -1), -1),
-        ("bhsd", 2, False, (-1, -1), -1),
-        ("sbhd", 2, True, (100, 0), 100),
-        ("bshd", 2, False, (100, -1), 100),
+        ("sbhd", 2, True, (-1, -1), -1, False),
+        ("sbhd", 1, False, (-1, -1), -1, False),
+        ("bshd", 2, False, (-1, -1), -1, False),
+        ("bhsd", 2, False, (-1, -1), -1, False),
+        ("sbhd", 2, True, (100, 0), 100, False),
+        ("bshd", 2, False, (100, -1), 100, False),
+        ("sbhd", 2, True, (100, 0), 100, True),
+        ("bshd", 2, False, (-1, -1), -1, True),
     ],
-    ids=["sbhd", "sbhd_b1", "bshd", "bhsd", "sbhd_sliding", "bshd_sliding_right_unbounded"],
+    ids=[
+        "sbhd",
+        "sbhd_b1",
+        "bshd",
+        "bhsd",
+        "sbhd_sliding",
+        "bshd_sliding_right_unbounded",
+        "sbhd_sliding_sink",
+        "bshd_sink",
+    ],
 )
 def test_forward_and_backward_route_to_the_gfx1250_kernels(
-    monkeypatch, layout, batch, fold, window_size, window_left
+    monkeypatch, layout, batch, fold, window_size, window_left, with_sink
 ):
     """FlashAttnFunc on "gfx1250": the gfx1250 kernels' entries get contiguous tensors and lse [B, Hq, Sq] in the
     kernels' layout, the backward with the forward's window, and the gfx950 sbhd impls are never reached. Contiguous
     SBHD storage of batch > 1 is handed over as [1, s, b * h, d] without a copy (the batch folded into the heads), any
     other byte order as contiguous BSHD; the gradients come back shaped like q / k / v, in the storage order the
-    kernels were given."""
+    kernels were given. An attention sink reaches both entries as fp32 [Hq of the kernels' problem] (repeated per batch
+    when the batch is folded), and its gradient comes back summed over the batch, also when no other input asks for
+    one."""
     from primus_turbo.pytorch.kernels.attention import attention_flydsl_gfx1250_impl as adapter
 
     monkeypatch.setattr(attention_impl, "is_gfx1250", lambda: True)
@@ -304,9 +332,10 @@ def test_forward_and_backward_route_to_the_gfx1250_kernels(
     monkeypatch.setattr(adapter, "_unavailable_reason", lambda: None)
     b, sq, skv, hq, hkv = batch, 128, 256, 4, 2
     kb, kh = (1, b) if fold else (b, 1)  # the kernels' batch, and their heads per head of the call
-    calls, base = [], {}
+    calls, base, sinks = [], {}, []
 
-    def fwd(q, k, v, softmax_scale, causal, window_left):
+    def fwd(q, k, v, softmax_scale, causal, window_left, sink):
+        sinks.append(sink)
         calls.append(
             (
                 "fwd",
@@ -321,11 +350,13 @@ def test_forward_and_backward_route_to_the_gfx1250_kernels(
         calls.append(("copy", q.data_ptr() != base["q"], k.data_ptr() != base["k"]))
         return torch.zeros_like(q), torch.zeros(kb, kh * hq, sq)
 
-    def bwd(dout, q, k, v, out, lse, softmax_scale, causal, deterministic, window_left):
+    def bwd(dout, q, k, v, out, lse, softmax_scale, causal, deterministic, window_left, sink):
         calls.append(
             ("bwd", tuple(dout.shape), dout.is_contiguous(), tuple(lse.shape), deterministic, window_left)
         )
-        return torch.ones_like(q), torch.ones_like(k), torch.ones_like(v)
+        sinks.append(sink)
+        dsink = torch.empty(0) if sink is None else torch.arange(1.0, sink.numel() + 1)
+        return torch.ones_like(q), torch.ones_like(k), torch.ones_like(v), dsink
 
     def forbidden(*args, **kwargs):
         raise AssertionError("gfx950 FlyDSL impl reached on gfx1250")
@@ -344,11 +375,16 @@ def test_forward_and_backward_route_to_the_gfx1250_kernels(
         return torch.randn(b, s, h, D, dtype=torch.bfloat16)
 
     q, k, v = (make(s, h).requires_grad_() for s, h in ((sq, hq), (skv, hkv), (skv, hkv)))
+    sink = torch.arange(float(hq)).requires_grad_() if with_sink else None
+    alone = torch.arange(float(hq)).requires_grad_()  # a sink can be the only input that asks for a gradient
     base.update(q=q.data_ptr(), k=k.data_ptr())
     GlobalBackendManager.set_attn_backend(BackendType.FLYDSL, PrecisionType.BF16_FP16_FP32)
     try:
-        out, lse = flash_attn_func(q, k, v, causal=True, window_size=window_size, return_lse=True)
+        out, lse = flash_attn_func(q, k, v, causal=True, window_size=window_size, return_lse=True, sink=sink)
         out.sum().backward()
+        if with_sink:
+            detached = (t.detach() for t in (q, k, v))
+            flash_attn_func(*detached, causal=True, window_size=window_size, sink=alone).sum().backward()
     finally:
         GlobalBackendManager.set_attn_backend(None, PrecisionType.BF16_FP16_FP32)
 
@@ -368,12 +404,22 @@ def test_forward_and_backward_route_to_the_gfx1250_kernels(
     assert out.shape == (b, sq, hq, D) and lse.shape == (b, hq, sq)
     assert q.grad.shape == (b, sq, hq, D) and torch.all(q.grad == 1)
     assert k.grad.shape == (b, skv, hkv, D) and torch.all(k.grad == 1)
+    if with_sink:
+        for got in sinks:  # kernel head n is head n % hq of the call
+            assert got.is_contiguous() and torch.equal(got, torch.arange(float(hq)).repeat(kh))
+        assert [c[0] for c in calls[3:]] == ["fwd", "copy", "bwd"]
+        for grad in (sink.grad, alone.grad):
+            assert torch.equal(grad, torch.arange(1.0, kh * hq + 1).view(kh, hq).sum(0))
+    else:
+        assert sinks == [None, None]
 
 
 @needs_flydsl
-@pytest.mark.parametrize("dynamic", [False, True])
+@pytest.mark.parametrize(
+    ("dynamic", "with_sink"), [(False, False), (True, False), (True, True)], ids=["static", "dynamic", "sink"]
+)
 @pytest.mark.parametrize("first_call", [False, True], ids=["resolved", "first_call"])
-def test_torch_compile_traces_the_custom_ops(monkeypatch, dynamic, first_call):
+def test_torch_compile_traces_the_custom_ops(monkeypatch, dynamic, with_sink, first_call):
     """torch.compile(fullgraph) of FlashAttnFunc on meta tensors: the gate, flydsl version check
     included, traces without a graph break -- also as the process's first gate call, which
     imports the kernel package -- and the forward and backward AOT graphs each hold the gfx1250
@@ -400,16 +446,17 @@ def test_torch_compile_traces_the_custom_ops(monkeypatch, dynamic, first_call):
         return compiler
 
     q, k, v = (t.requires_grad_() for t in _meta(b, sq, skv, hq, hkv))
+    sink = torch.empty(hq, device="meta").requires_grad_() if with_sink else None
     backend = aot_autograd(fw_compiler=record("fw"), bw_compiler=record("bw"))
 
     @torch.compile(fullgraph=True, dynamic=dynamic, backend=backend)
-    def fn(q, k, v):
-        return flash_attn_func(q, k, v, causal=True, return_lse=True)
+    def fn(q, k, v, sink):
+        return flash_attn_func(q, k, v, causal=True, return_lse=True, sink=sink)
 
     torch._dynamo.reset()
     try:
         with _pinned_flydsl():
-            out, lse = fn(q, k, v)
+            out, lse = fn(q, k, v, sink)
             (out.float().sum() + lse.sum()).backward()
     finally:
         torch._dynamo.reset()
@@ -420,7 +467,7 @@ def test_torch_compile_traces_the_custom_ops(monkeypatch, dynamic, first_call):
     }
     assert out.shape == (b, sq, hq, D) and out.dtype == torch.bfloat16
     assert lse.shape == (b, hq, sq) and lse.dtype == torch.float32
-    for x, ref in ((q.grad, q), (k.grad, k), (v.grad, v)):
+    for x, ref in ((q.grad, q), (k.grad, k), (v.grad, v)) + (((sink.grad, sink),) if with_sink else ()):
         assert x.shape == ref.shape and x.dtype == ref.dtype
 
 
@@ -728,12 +775,25 @@ def test_forward_refuses_tensors_on_two_devices():
         ("lse", lambda: torch.empty(1, 4, 256), "one device"),
         ("do", lambda: torch.empty(1, 256, 4, D, dtype=torch.bfloat16), "one device"),
         ("o", lambda: torch.empty(1, 256, 4, D, dtype=torch.float16, device="meta"), "contiguous bfloat16"),
+        ("sink", lambda: torch.empty(2, device="meta"), "sink must be a contiguous float32 tensor of shape"),
+        ("sink", lambda: torch.empty(4), "one device"),
     ],
-    ids=["do_shape", "o_shape", "lse_seq_major", "lse_bf16", "lse_on_cpu", "do_on_cpu", "o_fp16"],
+    ids=[
+        "do_shape",
+        "o_shape",
+        "lse_seq_major",
+        "lse_bf16",
+        "lse_on_cpu",
+        "do_on_cpu",
+        "o_fp16",
+        "sink_per_kv_head",
+        "sink_on_cpu",
+    ],
 )
 def test_backward_refuses_mismatched_tensors(monkeypatch, name, make, match):
-    """flash_attn_bwd checks do / o / lse against q before launching anything: the kernels take
-    every shape from q and k, so a smaller tensor would be read past its end."""
+    """flash_attn_bwd checks do / o / lse (and a sink, as flash_attn_fwd does) against q before
+    launching anything: the kernels take every shape from q and k, so a smaller tensor would be
+    read past its end."""
     from primus_turbo.flydsl.attention.gfx1250 import interface
 
     def forbidden(*args):
@@ -747,8 +807,12 @@ def test_backward_refuses_mismatched_tensors(monkeypatch, name, make, match):
         "lse": torch.empty(1, 4, 256, device="meta"),
     }
     tensors[name] = make()
+    sink = tensors.get("sink")
     with pytest.raises(ValueError, match=match):
-        interface.flash_attn_bwd(tensors["do"], q, k, v, tensors["o"], tensors["lse"], causal=True)
+        interface.flash_attn_bwd(tensors["do"], q, k, v, tensors["o"], tensors["lse"], causal=True, sink=sink)
+    if sink is not None:
+        with pytest.raises(ValueError, match=match):
+            interface.flash_attn_fwd(q, k, v, causal=True, sink=sink)
 
 
 # ---------------------------------------------------------------------------
@@ -936,6 +1000,17 @@ def test_backward_kernels_and_streams(monkeypatch, tile_kernels_backward, shape,
     assert (dq.shape, dk.shape, dv.shape) == (q.shape, k.shape, v.shape)
     assert dq.dtype == dk.dtype == dv.dtype == torch.bfloat16
 
+    def no_memory(*args):
+        raise RuntimeError("the sink's reduction cannot allocate")
+
+    # with a sink, its gradient is reduced between the dQ chain's launches and the join, which a raise must not skip
+    monkeypatch.setattr(interface, "_dsink", no_memory)
+    events.clear()
+    with pytest.raises(RuntimeError, match="cannot allocate"):
+        sink = torch.empty(hq, device="meta")
+        interface.flash_attn_bwd(q, q, k, v, q, lse, causal=True, deterministic=True, sink=sink)
+    assert events[-1] == ("wait", "caller", "side")
+
 
 # ---------------------------------------------------------------------------
 # Numerics (gfx1250)
@@ -958,21 +1033,27 @@ def _inputs(b, sq, skv, hq, hkv, d=D, layout="bshd", seed=0):
     return make(sq, hq), make(skv, hkv), make(skv, hkv), make(sq, hq)
 
 
-def _reference(q, k, v, dout, causal, window_left=-1):
+def _reference(q, k, v, dout, causal, window_left=-1, sink=None, scale=None):
     """fp32 attention and its gradients on the CPU; bottom-right causal, with a sliding window of
-    ``window_left`` keys left of the diagonal when >= 0; returns lse too."""
+    ``window_left`` keys left of the diagonal when >= 0; returns lse too. ``sink``: one logit per
+    q head that joins every softmax with no value row; its gradient is then returned last."""
     q, k, v = (t.detach().float().requires_grad_() for t in (q, k, v))
     sq, skv, g = q.shape[1], k.shape[1], q.shape[2] // k.shape[2]
-    s = torch.einsum("bqhd,bkhd->bhqk", q, k.repeat_interleave(g, 2)) / math.sqrt(q.shape[-1])
+    s = torch.einsum("bqhd,bkhd->bhqk", q, k.repeat_interleave(g, 2))
+    s = s / math.sqrt(q.shape[-1]) if scale is None else s * scale
     if causal:
         mask = torch.ones(sq, skv, dtype=torch.bool).triu(skv - sq + 1)
         if window_left >= 0:
             mask |= torch.ones(sq, skv, dtype=torch.bool).tril(skv - sq - window_left - 1)
         s = s.masked_fill(mask, float("-inf"))
+    if sink is not None:
+        sink = sink.detach().float().requires_grad_()
+        s = torch.cat([s, sink.view(1, -1, 1, 1).expand(*s.shape[:3], 1)], -1)
     lse = torch.logsumexp(s, -1)
-    out = torch.einsum("bhqk,bkhd->bqhd", s.softmax(-1), v.repeat_interleave(g, 2))
+    out = torch.einsum("bhqk,bkhd->bqhd", s.softmax(-1)[..., :skv], v.repeat_interleave(g, 2))
     out.backward(dout.float())
-    return out.detach(), lse.detach(), q.grad, k.grad, v.grad
+    grads = (q.grad, k.grad, v.grad) if sink is None else (q.grad, k.grad, v.grad, sink.grad)
+    return (out.detach(), lse.detach(), *grads)
 
 
 @contextlib.contextmanager
@@ -987,14 +1068,19 @@ def _pinned_flydsl():
 
 def _run(q, k, v, dout, causal, **kwargs):
     q, k, v = (t.to("cuda").requires_grad_() for t in (q, k, v))
+    sink = kwargs.get("sink")
+    if sink is not None:
+        kwargs["sink"] = sink = sink.to("cuda").requires_grad_()
     with _pinned_flydsl():
         out, lse = flash_attn_func(q, k, v, causal=causal, return_lse=True, **kwargs)
     out.backward(dout.to("cuda"))
-    return out, lse, q.grad, k.grad, v.grad
+    grads = (q.grad, k.grad, v.grad) if sink is None else (q.grad, k.grad, v.grad, sink.grad)
+    return (out, lse, *grads)
 
 
 def _check(got, ref, min_db=40.0):
-    for name, x, r in zip(("out", "lse", "dq", "dk", "dv"), got, ref):
+    assert len(got) == len(ref)
+    for name, x, r in zip(("out", "lse", "dq", "dk", "dv", "dsink"), got, ref):
         assert x.shape == r.shape, (name, x.shape, r.shape)
         x = x.float().cpu()
         assert torch.isfinite(x).all(), f"{name} has non-finite values"
@@ -1188,6 +1274,47 @@ def test_matches_reference_at_head_dim_64_and_with_a_sliding_window(shape, d, ca
     window_size = (window_left, 0) if window_left >= 0 else (-1, -1)
     got = _run(q, k, v, dout, causal, window_size=window_size)
     _check(got, _reference(q, k, v, dout, causal, window_left))
+
+
+@needs_gfx1250
+@pytest.mark.parametrize(
+    ("shape", "d", "causal", "window_left", "layout", "sched"),
+    [
+        ("gqa8_small_grid", 64, True, -1, "bshd", False),
+        ("gqa8_large_grid", 64, True, 128, "bshd", False),
+        ("gqa4", 64, True, 100, "sbhd", False),
+        ("llama_heads_large_grid", 128, True, -1, "bshd", False),
+        ("gqa4", 128, True, -1, "bshd", True),
+        ("gqa16", 128, False, -1, "bshd", False),
+    ],
+    ids=["d64_small_grid", "d64_sliding", "d64_sliding_folded", "d128_fused", "d128_sched", "d128_full"],
+)
+def test_matches_reference_with_a_sink(monkeypatch, shape, d, causal, window_left, layout, sched):
+    """An attention sink, one logit per q head from far below the scores to far above them (so the
+    running max leads some rows' softmax and the sink others'): O, lse, dq / dk / dv and the
+    sink's own gradient on every forward tiling and backward path (two-kernel, fused, sched), with
+    the batch folded into the heads (the sink repeated per batch, its gradient summed), with the
+    sliding window and without a mask. At a softmax_scale of 0, or below fp32's range, the sched
+    backward's row constant cannot hold the sink's gradient: such a call takes another path."""
+    from primus_turbo.flydsl.attention.gfx1250 import interface
+
+    # the sched backward at this size, or never: which of the two a size takes follows the device's CU count
+    if sched:
+        monkeypatch.setattr(interface, "SCHED_MIN_ITEMS_PER_CU", 0)
+    else:
+        monkeypatch.setattr(interface, "BWD_SCHED", False)
+    q, k, v, dout = _inputs(*_NUMERIC_SHAPES[shape], d=d, layout=layout)
+    sink = torch.linspace(-6.0, 6.0, q.shape[2])
+    window_size = (window_left, 0) if window_left >= 0 else (-1, -1)
+    got = _run(q, k, v, dout, causal, window_size=window_size, sink=sink)
+    _check(got, _reference(q, k, v, dout, causal, window_left, sink))
+    if sched:
+        assert not interface._sched._NO_ROOM, "no memory for a dS scratch: another backward ran instead"
+    for scale in (0.0, 1e-39) if sched else ():
+        got = _run(q, k, v, dout, causal, window_size=window_size, sink=sink, softmax_scale=scale)
+        ref = _reference(q, k, v, dout, causal, window_left, sink, scale=scale)
+        assert all(torch.isfinite(x).all() for x in got)
+        assert compute_snr(ref[-1], got[-1].cpu()) > 40.0
 
 
 @needs_gfx1250
@@ -1456,6 +1583,25 @@ def test_sched_backward_launch_plan(monkeypatch, shape, causal, taken):
             ("launch_dkdv", "caller"),
             ("launch_dqds", "caller"),
         ]
+
+
+@needs_flydsl
+def test_sched_backward_with_a_sink(monkeypatch):
+    """A sink leaves the backward's dispatch alone, and its gradient comes from the row constant of the path taken:
+    the sched backward's ND = -softmax_scale * rowsum(dO * O), fp32, with weight 1 / softmax_scale. At a scale ND
+    cannot hold the gradient at (0, or below fp32's range) the per-tile kernels take the call, with their delta."""
+    interface, events, _ = _sched_backward_on_host(monkeypatch)
+    b, sq, _, hq, _ = _LLAMA
+    q, k, v = _meta(*_LLAMA)
+    lse, sink = torch.empty(b, hq, sq, device="meta"), torch.empty(hq, device="meta")
+    weights, dsink = [], interface._dsink
+    monkeypatch.setattr(interface, "_dsink", lambda *a: weights.append(a[3]) or dsink(*a))
+    for scale, taken in ((0.125, True), (0.0, False), (1e-39, False)):
+        events.clear()
+        grads = interface.flash_attn_bwd(q, q, k, v, q, lse, softmax_scale=scale, sink=sink)
+        assert [g.shape for g in grads] == [q.shape, k.shape, v.shape, sink.shape]
+        assert (("launch_dkdv", "caller") in events) == taken and (("tile", "dkdv_fused") in events) != taken
+    assert weights == [8.0, -1.0, -1.0]
 
 
 @needs_flydsl

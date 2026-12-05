@@ -181,7 +181,7 @@ def test_gate_accepts(monkeypatch, dims, kwargs, layout):
         pytest.param({}, {"dropout_p": 0.1}, id="dropout"),
         pytest.param({}, {"bias": torch.empty(1)}, id="bias"),
         pytest.param({}, {"alibi_slopes": torch.empty(2)}, id="alibi"),
-        pytest.param({}, {"sink": torch.empty(2)}, id="sink"),
+        pytest.param({}, {"sink": torch.empty(2, device="meta")}, id="sink"),
         pytest.param({}, {"return_softmax": True}, id="return_softmax"),
     ],
 )
@@ -264,6 +264,7 @@ def test_pinned_flydsl_refuses_instead_of_falling_back(monkeypatch, tensors):
         pytest.param({}, {"window_size": (-1, 64)}, id="right_window"),
         pytest.param({}, {"return_attn_probs": True}, id="return_attn_probs"),
         pytest.param({}, {"softmax_scale": True}, id="bool_scale"),
+        pytest.param({}, {"sink": torch.empty(2, device="meta")}, id="sink"),
         pytest.param({"d_qk": 96, "d_v": 96}, {}, id="hd96"),
         pytest.param({"skv": 288}, {}, id="skv_not_multiple_of_64"),
     ],

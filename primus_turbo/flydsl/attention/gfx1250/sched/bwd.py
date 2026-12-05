@@ -395,13 +395,16 @@ def flash_attn_bwd(
     lse: torch.Tensor,
     softmax_scale: float,
     plans: Optional[List[Tuple[int, int, int]]] = None,
+    row_consts: Optional[list] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Gradients (dq, dk, dv) of causal flash attention at head dim 128 on gfx1250, laid out like q, k, v.
 
     q / out / dout [B, Sq, Hq, 128], k / v [B, Skv, Hkv, 128] (Hq a multiple of Hkv), contiguous bf16 on one device;
     lse [B, Hq, Sq] fp32 natural log, as the forward returns it. The mask is bottom-right causal. ``plans``: the
     (kv heads per chunk, streams, scratch bytes) to try in order, a non-empty part of ds_chunkings' (all of them
-    within the budget when None).
+    within the budget when None). ``row_consts``: a list that receives k_delta_bshd's two [B, Hq, Sq] fp32 outputs,
+    NL = -LOG2E * lse and ND = -softmax_scale * rowsum(dO * O), for a caller that needs the row sums too (the
+    gradient of an attention sink).
     """
     b, sq, hq, _ = q.shape
     skv, hkv = k.shape[1], k.shape[2]
@@ -419,4 +422,6 @@ def flash_attn_bwd(
     with _joined(stream, streams.pop() if streams else None):
         for launcher, args in launches:
             _launch(launcher, args)
+    if row_consts is not None:
+        row_consts.extend(bufs[:2])
     return bufs[2:]

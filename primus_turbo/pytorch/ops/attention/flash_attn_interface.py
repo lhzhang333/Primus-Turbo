@@ -36,6 +36,7 @@ from primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx950_mla_impl imp
 from primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx1250_impl import (
     flash_attn_flydsl_gfx1250_backward_impl,
     flash_attn_flydsl_gfx1250_forward_impl,
+    flydsl_gfx1250_sink_unsupported_reason,
     flydsl_gfx1250_unsupported_reason,
 )
 from primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx1250_mla_impl import (
@@ -208,8 +209,8 @@ class FlashAttnFunc(torch.autograd.Function):
 
         if ctx.flydsl_gfx1250:
             # As for Triton: apply() is reachable without the gate.
-            if dropout_p != 0.0 or bias is not None or alibi_slopes is not None or sink is not None:
-                raise ValueError("gfx1250 flydsl attention does not implement dropout, bias, alibi or sink")
+            if dropout_p != 0.0 or bias is not None or alibi_slopes is not None:
+                raise ValueError("gfx1250 flydsl attention does not implement dropout, bias or alibi")
             if return_softmax:
                 raise ValueError("gfx1250 flydsl attention cannot return the softmax matrix")
             if int(window_size[1]) > 0:
@@ -224,6 +225,8 @@ class FlashAttnFunc(torch.autograd.Function):
             # both passes.
             ctx.flydsl_gfx1250_mla = is_mla_head_dims(q, k, v)
             if ctx.flydsl_gfx1250_mla:
+                if sink is not None:
+                    raise ValueError("gfx1250 flydsl attention: the MLA kernels have no sink")
                 if int(window_size[0]) >= 0:
                     raise ValueError(
                         f"gfx1250 flydsl attention: the MLA kernels have no sliding window, got {window_size}"
@@ -243,15 +246,16 @@ class FlashAttnFunc(torch.autograd.Function):
                 # A left bound is the causal sliding window (causal makes a right bound of -1 a 0).
                 window_left = int(window_size[0])
                 reason = flydsl_gfx1250_unsupported_reason(q, k, v, causal, window_left)
+                reason = reason or flydsl_gfx1250_sink_unsupported_reason(sink, q)
                 if reason is not None:
                     raise ValueError(f"gfx1250 flydsl attention: {reason}")
                 # [b, s, h, d] in any byte order; the backward consumes the adapter's kernel-layout
-                # tensors and lse.
+                # tensors and lse (and sink).
                 out, lse, saved = flash_attn_flydsl_gfx1250_forward_impl(
-                    q, k, v, softmax_scale=softmax_scale, causal=causal, window_left=window_left
+                    q, k, v, softmax_scale=softmax_scale, causal=causal, window_left=window_left, sink=sink
                 )
                 ctx.window_left = window_left
-            if is_grad_enabled and _any_requires_grad(q, k, v):
+            if is_grad_enabled and _any_requires_grad(q, k, v, sink):
                 ctx.save_for_backward(*saved)
                 ctx.softmax_scale = softmax_scale
                 ctx.causal = causal
@@ -427,14 +431,18 @@ class FlashAttnFunc(torch.autograd.Function):
                     dout, *ctx.saved_tensors, softmax_scale=ctx.softmax_scale, causal=ctx.causal
                 )
             else:
-                dq, dk, dv = flash_attn_flydsl_gfx1250_backward_impl(
+                saved = ctx.saved_tensors  # the kernel-layout (q, k, v, out, lse), then the sink if any
+                dq, dk, dv, *dsink = flash_attn_flydsl_gfx1250_backward_impl(
                     dout,
-                    *ctx.saved_tensors,
+                    *saved[:5],
                     softmax_scale=ctx.softmax_scale,
                     causal=ctx.causal,
                     deterministic=ctx.deterministic,
                     window_left=ctx.window_left,
+                    sink=saved[5] if len(saved) > 5 else None,
                 )
+                if dsink:
+                    return _flash_attn_grads(dq, dk, dv, None, dsink[0])
             return _flash_attn_grads(dq, dk, dv, None, None)
 
         if ctx.backend == BackendType.FLYDSL and ctx.flydsl_gfx950_mla and ctx.mla_bshd:

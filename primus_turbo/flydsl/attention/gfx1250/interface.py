@@ -20,6 +20,11 @@ attends keys j <= i + (Skv - Sq). ``window_left >= 0`` (causal only) adds a slid
 query i attends keys [i + (Skv - Sq) - window_left, i + (Skv - Sq)], flash-attn's
 ``window_size=(window_left, 0)``.
 
+Both take an optional attention sink: contiguous fp32 [Hq] logits, one per q head, that join every
+query's softmax with no value row (the scores' scale: softmax_scale does not multiply them). The
+forward's O and lse then include the sink, the backward's dq / dk / dv follow from that lse with no
+change, and the backward also returns the sink's gradient.
+
 The supported range is ``unsupported_reason``'s: head_dim in ``HEAD_DIMS``, Hq / Hkv in
 ``GQA_RATIOS``, Sq a multiple of 64 and Skv of 32, no empty dimension, q and k each at most
 1 GiB (``MAX_TENSOR_BYTES``) and within the launch grid (``MAX_GRID_YZ``), Sq <= Skv when
@@ -153,6 +158,35 @@ def _check(q, k, v, causal, do=None, o=None, lse=None, window_left=-1):
             )
 
 
+def _check_sink(sink, q):
+    """Raise ValueError unless ``sink`` is None or contiguous fp32 [Hq] logits on q's device.
+
+    The forward kernel reads ``sink[h]`` for every q head h of the problem, so a shorter one
+    would be read past its end.
+    """
+    if sink is None:
+        return
+    hq = q.shape[2]
+    if sink.device != q.device:
+        raise ValueError(f"all tensors must be on one device, got q on {q.device} and sink on {sink.device}")
+    if sink.dtype != torch.float32 or tuple(sink.shape) != (hq,) or not sink.is_contiguous():
+        raise ValueError(
+            f"sink must be a contiguous float32 tensor of shape {(hq,)}, got {sink.dtype} {tuple(sink.shape)}"
+        )
+
+
+def _dsink(sink, lse, rows, weight):
+    """The gradient of the sink logits, [Hq] fp32.
+
+    The sink takes the probability P_sink = exp(sink[h] - lse[b, h, i]) of query (b, h, i) and
+    has no value row, so dL/dsink[h] = -sum_{b, i} P_sink * delta with delta = rowsum(dO * O),
+    the row constant every backward here computes first. ``rows`` is that [B, Hq, Sq] fp32
+    delta with ``weight`` -1, or the sched backward's ND = -scale * delta with 1 / scale.
+    """
+    p = torch.sub(sink.view(1, -1, 1), lse).exp_()
+    return p.mul_(rows).sum((0, 2)).mul_(weight)
+
+
 _NUM_CU = {}
 _TOTAL_MEMORY = {}
 
@@ -191,18 +225,20 @@ def _sched_fwd_ok(b, sq, skv, hq, hkv, d, causal, wl):
     )
 
 
-def flash_attn_fwd(q, k, v, softmax_scale=None, causal=True, window_left=-1):
+def flash_attn_fwd(q, k, v, softmax_scale=None, causal=True, window_left=-1, sink=None):
     """Returns (o [B, Sq, Hq, D] bf16, lse [B, Hq, Sq] fp32 natural log).
 
-    A causal problem of head dim 128 without a sliding window, inside the sched forward's shape rules (_sched_fwd_ok:
-    Skv a multiple of 64 too), runs on it; anything else on flash_attn_fwd_kernel's tilings."""
+    A causal problem of head dim 128 without a sliding window and without a sink, inside the sched forward's shape
+    rules (_sched_fwd_ok: Skv a multiple of 64 too), runs on it; anything else on flash_attn_fwd_kernel's tilings,
+    which fold a ``sink`` (fp32 [Hq], see the module docstring) into the softmax."""
     _check(q, k, v, causal, window_left=window_left)
+    _check_sink(sink, q)
     b, sq, hq, d = q.shape
     skv, hkv = k.shape[1], k.shape[2]
     wl = _window(window_left, skv)
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(d)
-    if _sched_fwd_ok(b, sq, skv, hq, hkv, d, causal, wl):
+    if sink is None and _sched_fwd_ok(b, sq, skv, hq, hkv, d, causal, wl):
         return _sched_fwd.flash_attn_fwd(q, k, v, float(softmax_scale))
     # An under-filled grid is bound by its heaviest workgroup's latency; the small-grid
     # tiling uses 64-row workgroups (BLOCK_M 64 instead of 256) to spread the work.
@@ -212,7 +248,7 @@ def flash_attn_fwd(q, k, v, softmax_scale=None, causal=True, window_left=-1):
     else:
         tiling = _fwd.HD64 if d == 64 else _fwd.DEFAULT
     return _fwd.flash_attn_fwd(
-        q, k, v, tiling, softmax_scale=float(softmax_scale), causal=bool(causal), window_left=wl
+        q, k, v, tiling, softmax_scale=float(softmax_scale), causal=bool(causal), window_left=wl, sink=sink
     )
 
 
@@ -283,7 +319,7 @@ def _fused_ok(sq, skv, d, causal, wl):
     )
 
 
-def _flash_attn_bwd_fused(do, q, k, v, o, lse, scale, stream):
+def _flash_attn_bwd_fused(do, q, k, v, o, lse, scale, stream, sink=None):
     b, sq, hq, d = q.shape
     skv, hkv = k.shape[1], k.shape[2]
     g = hq // hkv
@@ -366,6 +402,8 @@ def _flash_attn_bwd_fused(do, q, k, v, o, lse, scale, stream):
         )
     dq = torch.empty((b, sq, hq, d), device=q.device, dtype=q.dtype)
     _launch("dq_cvt", _fused.launch_dq_cvt, (dqa, dq, sq, hq, b * hq * (sq // 32), scale, stream))
+    if sink is not None:
+        return dq, dk, dv, _dsink(sink, lse, delta, -1.0)
     return dq, dk, dv
 
 
@@ -419,22 +457,27 @@ def _sched_plans(b, sq, skv, hq, hkv, d, causal, wl, device):
     return plans
 
 
-def _sched_bwd(do, q, k, v, o, lse, scale, plans):
-    """The sched backward's (dq, dk, dv) on the first of ``plans`` with memory, or None when the device has no memory
-    for it (the dS scratch of the last plan; its other buffers; its item tables): the caller then goes on with the
-    dispatch the call had before these kernels, whose own buffers may not fit either (the fused backward's fp32 dQ
-    accumulator is twice q). Every allocation of the sched backward comes before its launches, but for k_delta_bshd,
-    which writes buffers of that backward's own: a call that ends here has written nothing the caller sees.
-    sched.scratch_unavailable keeps the later calls from failing the same way while this process holds as much
-    memory (one in sched.RETRY_AFTER is tried all the same)."""
+def _sched_bwd(do, q, k, v, o, lse, scale, plans, sink=None):
+    """The sched backward's (dq, dk, dv), with the gradient of ``sink`` behind them when there is one (from the
+    backward's row constant ND = -scale * rowsum(dO * O)), on the first of ``plans`` with memory, or None when the
+    device has no memory for it (the dS scratch of the last plan; its other buffers; its item tables): the caller
+    then goes on with the dispatch the call had before these kernels, whose own buffers may not fit either (the
+    fused backward's fp32 dQ accumulator is twice q). Every allocation of the sched backward comes before its
+    launches, but for k_delta_bshd, which writes buffers of that backward's own: a call that ends here has written
+    nothing the caller sees. (The sink's gradient is reduced after the launches; without the memory for its
+    [B, Hq, Sq] fp32 temporary that reduction raises.) sched.scratch_unavailable keeps the later calls from failing
+    the same way while this process holds as much memory (one in sched.RETRY_AFTER is tried all the same)."""
     b, sq, hq, _ = q.shape
     skv, hkv = k.shape[1], k.shape[2]
     least = plans[-1][2]
     if not _sched.scratch_unavailable(q.device, b, sq, skv, hq, hkv, least):
+        grads, rows = None, None if sink is None else []
         try:
-            return _sched.flash_attn_bwd(do, q, k, v, o, lse, scale, plans)
+            grads = _sched.flash_attn_bwd(do, q, k, v, o, lse, scale, plans, rows)
         except torch.cuda.OutOfMemoryError:
             pass
+        if grads is not None:
+            return grads if sink is None else (*grads, _dsink(sink, lse, rows[1], 1.0 / scale))
         # past the handler: inside it the exception still holds the sched backward's frames, and they its buffers
         _sched.no_memory(q.device, b, sq, skv, hq, hkv, least)
     logger.warning(
@@ -449,8 +492,15 @@ def _sched_bwd(do, q, k, v, o, lse, scale, plans):
     return None
 
 
-def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, deterministic=False, window_left=-1):
-    """Returns (dq, dk, dv) in q/k/v's dtype and layout; dk/dv have Hkv heads.
+def flash_attn_bwd(
+    do, q, k, v, o, lse, softmax_scale=None, causal=True, deterministic=False, window_left=-1, sink=None
+):
+    """Returns (dq, dk, dv) in q/k/v's dtype and layout; dk/dv have Hkv heads. With a ``sink``
+    (the forward's fp32 [Hq] logits; o and lse are that forward's) it returns (dq, dk, dv, dsink),
+    dsink fp32 [Hq]: the kernels and their dispatch are the same with and without one (but at a
+    softmax_scale of 0, or below 1e-20 in magnitude, where a sink keeps the call off the sched
+    backward), since dq / dk / dv depend on the sink only through lse, and dsink is a reduction
+    over lse and the row sums of dO * O that every path computes first (_dsink).
 
     A ``deterministic`` call, and every call that is not causal, of head dim 64 or with a
     sliding window: the GQA reduction happens inside k_dkdv (one workgroup streams every q
@@ -478,6 +528,7 @@ def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, determi
     raises peak memory while the host runs ahead.
     """
     _check(q, k, v, causal, do=do, o=o, lse=lse, window_left=window_left)
+    _check_sink(sink, q)
     b, sq, hq, d = q.shape
     skv, hkv = k.shape[1], k.shape[2]
     wl = _window(window_left, skv)
@@ -489,13 +540,16 @@ def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, determi
     g = hq // hkv
     cz = int(bool(causal))
     stream = torch.cuda.current_stream()
-    plans = [] if deterministic else _sched_plans(b, sq, skv, hq, hkv, d, causal, wl, q.device)
+    # (the sched backward keeps -scale * rowsum(dO * O) in fp32: a sink's gradient cannot be had from it at scale 0,
+    # nor at a scale so small that the product, or 1 / scale, leaves fp32's range)
+    sched = not deterministic and (sink is None or abs(scale) >= 1e-20)
+    plans = _sched_plans(b, sq, skv, hq, hkv, d, causal, wl, q.device) if sched else []
     if plans:
-        grads = _sched_bwd(do, q, k, v, o, lse, scale, plans)
+        grads = _sched_bwd(do, q, k, v, o, lse, scale, plans, sink)
         if grads is not None:
             return grads
     if not deterministic and _fused_ok(sq, skv, d, causal, wl):
-        return _flash_attn_bwd_fused(do, q, k, v, o, lse, scale, stream)
+        return _flash_attn_bwd_fused(do, q, k, v, o, lse, scale, stream, sink)
     wl = max(wl, 0)  # read by the kernels only when win
     n_rows = b * sq * hq
 
@@ -665,6 +719,13 @@ def flash_attn_bwd(do, q, k, v, o, lse, softmax_scale=None, causal=True, determi
             (dqp, dq, n_vec, nsp_q, -(-n_vec // _bwd.RED_THREADS), side),
         )
 
-    # Join: whatever the caller issues next on its stream is ordered after the dQ chain.
-    stream.wait_stream(side)
+    try:
+        # The sink's gradient, on the caller's stream behind the dK/dV chain, while the dQ chain runs.
+        dsink = None if sink is None else _dsink(sink, lse, delta, -1.0)
+    finally:
+        # Join: whatever the caller issues next on its stream is ordered after the dQ chain. Also when the
+        # reduction above raises (it allocates): the dQ chain's buffers are released behind the join only.
+        stream.wait_stream(side)
+    if sink is not None:
+        return dq, dk, dv, dsink
     return dq, dk, dv

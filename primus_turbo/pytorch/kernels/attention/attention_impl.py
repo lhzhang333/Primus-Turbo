@@ -42,6 +42,7 @@ from primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx950_mla_impl imp
 )
 from primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx1250_impl import (
     flash_attn_flydsl_gfx1250_forward_impl,
+    flydsl_gfx1250_sink_unsupported_reason,
     flydsl_gfx1250_unsupported_reason,
 )
 from primus_turbo.pytorch.kernels.attention.attention_flydsl_gfx1250_mla_impl import (
@@ -234,16 +235,19 @@ def _flydsl_gfx1250_ok(
     head-dim-64/128 GQA kernels (primus_turbo/flydsl/attention/gfx1250).
 
     Both take bf16 in any byte order (the tensors are [b, s, h, d]-shaped) and no dropout, bias,
-    ALiBi, sink or returned softmax; the GQA kernels also take a causal sliding window
-    (window_size (left, 0), or (left, -1) with causal, whose right bound causal makes 0), the
-    MLA kernels none. The shape rules (sequence multiples, sizes, sq <= skv when causal) and the
+    ALiBi or returned softmax; the GQA kernels also take a causal sliding window
+    (window_size (left, 0), or (left, -1) with causal, whose right bound causal makes 0) and an
+    attention sink (fp32 [Hq], one logit per q head, on q's device), the MLA kernels neither. The
+    shape rules (sequence multiples, sizes, sq <= skv when causal) and the
     flydsl release are each family's own, asked rather than restated.
     """
     if k is None or v is None or any(t.ndim != 4 for t in (q, k, v)):
         return False
     if dropout_p != 0.0 or return_softmax or bias is not None or alibi_slopes is not None:
         return False
-    if sink is not None:
+    if sink is not None and (
+        is_mla_head_dims(q, k, v) or flydsl_gfx1250_sink_unsupported_reason(sink, q) is not None
+    ):
         return False
     # No window on the right: full attention, plain causal (which may arrive as (-1, 0)), or a
     # causal sliding window (left, 0).
@@ -331,7 +335,7 @@ class DenseAttnFwdFlydslBackend(KernelBackend):
                 out, lse, _ = flash_attn_flydsl_gfx1250_mla_forward_impl(q, k, v, softmax_scale, causal)
             else:
                 out, lse, _ = flash_attn_flydsl_gfx1250_forward_impl(
-                    q, k, v, softmax_scale, causal, int(window_size[0])
+                    q, k, v, softmax_scale, causal, int(window_size[0]), kwargs.get("sink")
                 )
             return (out, lse) if return_lse else out
         if is_mla_head_dims(q, k, v) and mla_bshd_native(q, k, v):
@@ -427,7 +431,7 @@ class DenseAttnFwdTritonBackend(KernelBackend):
     """Portable Triton attention: no CK, no aiter, no arch-specific extension.
 
     The general dense backend on gfx1250 -- FlyDSL there covers only the DeepSeek-V3 MLA head
-    dims and bf16 head_dim 64/128 without sink (q and k each at most 1 GiB), HipKittens
+    dims and bf16 head_dim 64/128 (q and k each at most 1 GiB; a sink only as fp32), HipKittens
     targets another arch, and the aiter path reaches CK, whose fmha backward rejects the call at
     runtime after the forward has succeeded. Its gate is narrow by construction, matching what
     the kernel asserts.
@@ -599,7 +603,9 @@ class FlashAttnDenseDispatcher(AutoKernelDispatcher):
             bool(causal),
             tuple(window_size),
             qkv_format,
-            sink is not None,
+            # A sink's dtype, shape and device decide eligibility too (FlyDSL on gfx1250 takes fp32
+            # [Hq] logits on q's device only).
+            None if sink is None else (sink.dtype, tuple(sink.shape), sink.device == q.device),
             bool(return_softmax),
             # These, seqlen_kv and v's head dim decide eligibility too (FlyDSL on gfx1250), and a
             # cache hit replays the tuned backend without asking can_handle again.
