@@ -21,6 +21,10 @@ the waves, double-buffered by row parity. The row loop is unrolled and every row
 under the previous row's reductions. Each workgroup writes its weight-gradient column sums as fp32 partial rows; a
 second launch (Triton) reduces them, finishes the gate's gradient and adds the gradients, rounded to the parameter's
 dtype, into ``main_grad``. The column sums run in a fixed order: deterministic, last bits differ from Inductor's.
+
+``muse_gated_norm_bwd_accum`` is the backward of a gated residual and of the centered norm that reads its output, in
+three launches: the centered kernel adds the gradient that output gets from its other consumer as it stores (the
+sum autograd would compute with one more launch), and one launch finishes the three weight gradients.
 """
 
 import flydsl.compiler as flyc
@@ -85,12 +89,17 @@ def _block_sum(red, slot, wave, val, waves=WAVES):
     return s.ir_value() if hasattr(s, "ir_value") else s
 
 
-def _make_centered_bwd(h, eps, rows, waves):
+def _make_centered_bwd(h, eps, rows, waves, with_other):
+    """``with_other``: E is the gradient the norm's input gets from its other consumer and DX holds
+    ``round(round(dx) + e)``, autograd's bf16 sum of the two (E is not read otherwise)."""
     threads = LANES * waves
     nv = h // (threads * VEC)
 
-    @flyc.kernel(name="muse_centered_norm_bwd", known_block_size=[threads, 1, 1])
-    def kern(X: fx.Tensor, G: fx.Tensor, GAIN: fx.Tensor, DX: fx.Tensor, PART: fx.Tensor):
+    @flyc.kernel(
+        name="muse_centered_norm_sum_bwd" if with_other else "muse_centered_norm_bwd",
+        known_block_size=[threads, 1, 1],
+    )
+    def kern(X: fx.Tensor, G: fx.Tensor, E: fx.Tensor, GAIN: fx.Tensor, DX: fx.Tensor, PART: fx.Tensor):
         @fx.struct
         class Smem:
             red: fx.Array[fx.Float32, 4 * waves, 16]
@@ -104,6 +113,7 @@ def _make_centered_bwd(h, eps, rows, waves):
         x_r, g_r, gain_r, dx_r, part_r = (
             create_buffer_resource(a, max_size=True) for a in (X, G, GAIN, DX, PART)
         )
+        in_r = (x_r, g_r, create_buffer_resource(E, max_size=True)) if with_other else (x_r, g_r)
         cols = [
             ((wave * fx.Int32(nv) + fx.Int32(k)) * fx.Int32(LANES) + lane) * fx.Int32(VEC) for k in range(nv)
         ]
@@ -123,14 +133,12 @@ def _make_centered_bwd(h, eps, rows, waves):
 
         def load(i):
             base = (row0 + fx.Int32(i)) * fx.Int32(h)
-            return (
-                [buffer_load(x_r, base + c, vec_width=VEC, dtype=bf16) for c in cols],
-                [buffer_load(g_r, base + c, vec_width=VEC, dtype=bf16) for c in cols],
-            )
+            return tuple([buffer_load(r_, base + c, vec_width=VEC, dtype=bf16) for c in cols] for r_ in in_r)
 
         nxt = load(0)
         for i in range(rows):
-            xs, gs = nxt
+            xs, gs = nxt[0], nxt[1]
+            es = nxt[-1]  # with_other: the E row
             if i + 1 < rows:
                 nxt = load(i + 1)
             base = (row0 + fx.Int32(i)) * fx.Int32(h)
@@ -154,6 +162,8 @@ def _make_centered_bwd(h, eps, rows, waves):
             m = _vector.broadcast(f32v, fx.arith.mulf(s2, inv_h))
             for k, c in enumerate(cols):
                 dx = fx.arith.mulf(r, fx.arith.subf(gn[k], fx.arith.mulf(n[k], m)))
+                if const_expr(with_other):
+                    dx = fx.arith.addf(_round_bf16(dx, f32v, bf16v), fx.arith.extf(f32v, es[k]))
                 buffer_store(fx.arith.trunc_f(bf16v, dx), dx_r, base + c)
         pbase = bx * fx.Int32(h)
         for k, c in enumerate(cols):
@@ -181,15 +191,37 @@ def _launch_centered_bwd(
     waves: fx.Constexpr[int],
     stream: fx.Stream,
 ):
-    _make_centered_bwd(h, eps, rows, waves)(X, G, GAIN, DX, PART).launch(
+    # G stands in for E, which this variant does not read
+    _make_centered_bwd(h, eps, rows, waves, False)(X, G, G, GAIN, DX, PART).launch(
+        grid=(n_rows // rows, 1, 1), block=(LANES * waves, 1, 1), stream=stream
+    )
+
+
+@flyc.jit
+def _launch_centered_sum_bwd(
+    X,
+    G,
+    E,
+    GAIN,
+    DX,
+    PART,
+    h: fx.Constexpr[int],
+    n_rows: fx.Constexpr[int],
+    rows: fx.Constexpr[int],
+    eps: fx.Constexpr[float],
+    waves: fx.Constexpr[int],
+    stream: fx.Stream,
+):
+    _make_centered_bwd(h, eps, rows, waves, True)(X, G, E, GAIN, DX, PART).launch(
         grid=(n_rows // rows, 1, 1), block=(LANES * waves, 1, 1), stream=stream
     )
 
 
 @triton.jit
-def _finish_kernel(PART, MAIN, n_parts, H, PARAM_DTYPE: tl.constexpr, BC: tl.constexpr, RB: tl.constexpr):
-    cols = tl.program_id(0) * BC + tl.arange(0, BC)
-    cmask = cols < H
+def _add_col_sums(
+    PART, MAIN, n_parts, H, cols, cmask, PARAM_DTYPE: tl.constexpr, BC: tl.constexpr, RB: tl.constexpr
+):
+    # MAIN[cols] += round(PART's column sums), round: to the parameter's dtype
     acc = tl.zeros([RB, BC], dtype=tl.float32)
     for p0 in range(0, n_parts, RB):
         prow = p0 + tl.arange(0, RB)
@@ -201,6 +233,12 @@ def _finish_kernel(PART, MAIN, n_parts, H, PARAM_DTYPE: tl.constexpr, BC: tl.con
     dw = tl.sum(acc, axis=0)
     main = tl.load(MAIN + cols, mask=cmask, other=0.0).to(tl.float32)
     tl.store(MAIN + cols, (main + dw.to(PARAM_DTYPE).to(tl.float32)).to(MAIN.dtype.element_ty), mask=cmask)
+
+
+@triton.jit
+def _finish_kernel(PART, MAIN, n_parts, H, PARAM_DTYPE: tl.constexpr, BC: tl.constexpr, RB: tl.constexpr):
+    cols = tl.program_id(0) * BC + tl.arange(0, BC)
+    _add_col_sums(PART, MAIN, n_parts, H, cols, cols < H, PARAM_DTYPE, BC, RB)
 
 
 _TL = {torch.float32: tl.float32, torch.bfloat16: tl.bfloat16, torch.float16: tl.float16}
@@ -401,7 +439,7 @@ def _launch_gated_bwd(
 
 
 @triton.jit
-def _gated_finish_kernel(
+def _add_gate_grads(
     PART,
     GATE,
     GATE_MAIN,
@@ -409,14 +447,15 @@ def _gated_finish_kernel(
     n_parts,
     H,
     inv_temp,
+    cols,
+    cmask,
     HAS_POST: tl.constexpr,
     GATE_DTYPE: tl.constexpr,
     POST_DTYPE: tl.constexpr,
     BC: tl.constexpr,
     RB: tl.constexpr,
 ):
-    cols = tl.program_id(0) * BC + tl.arange(0, BC)
-    cmask = cols < H
+    # PART's column sums (d alpha, d beta, d post weight) -> the gate's and the post-norm weight's main_grad
     a = tl.zeros([RB, BC], dtype=tl.float32)
     b = tl.zeros([RB, BC], dtype=tl.float32)
     p = tl.zeros([RB, BC], dtype=tl.float32)
@@ -450,6 +489,28 @@ def _gated_finish_kernel(
             (pm + dpw.to(POST_DTYPE).to(tl.float32)).to(POST_MAIN.dtype.element_ty),
             mask=cmask,
         )
+
+
+@triton.jit
+def _gated_finish_kernel(
+    PART,
+    GATE,
+    GATE_MAIN,
+    POST_MAIN,
+    n_parts,
+    H,
+    inv_temp,
+    HAS_POST: tl.constexpr,
+    GATE_DTYPE: tl.constexpr,
+    POST_DTYPE: tl.constexpr,
+    BC: tl.constexpr,
+    RB: tl.constexpr,
+):
+    cols = tl.program_id(0) * BC + tl.arange(0, BC)
+    _add_gate_grads(
+        PART, GATE, GATE_MAIN, POST_MAIN, n_parts, H, inv_temp, cols, cols < H, HAS_POST, GATE_DTYPE, POST_DTYPE,
+        BC, RB,
+    )  # fmt: skip
 
 
 def muse_gated_residual_bwd_accum(
@@ -517,4 +578,142 @@ def muse_gated_residual_bwd_accum(
     return d_branch.view(branch.shape), d_res.view(residual.shape)
 
 
-__all__ = ["muse_norm_bwd_supported", "muse_centered_norm_bwd_accum", "muse_gated_residual_bwd_accum"]
+@triton.jit
+def _gated_norm_finish_kernel(
+    PART,
+    NPART,
+    GATE,
+    GATE_MAIN,
+    POST_MAIN,
+    NORM_MAIN,
+    n_parts,
+    n_nparts,
+    H,
+    inv_temp,
+    HAS_POST: tl.constexpr,
+    GATE_DTYPE: tl.constexpr,
+    POST_DTYPE: tl.constexpr,
+    NORM_DTYPE: tl.constexpr,
+    BC: tl.constexpr,
+    RB: tl.constexpr,
+):
+    # _gated_finish_kernel and _finish_kernel in one launch
+    cols = tl.program_id(0) * BC + tl.arange(0, BC)
+    cmask = cols < H
+    _add_gate_grads(
+        PART, GATE, GATE_MAIN, POST_MAIN, n_parts, H, inv_temp, cols, cmask, HAS_POST, GATE_DTYPE, POST_DTYPE,
+        BC, RB,
+    )  # fmt: skip
+    _add_col_sums(NPART, NORM_MAIN, n_nparts, H, cols, cmask, NORM_DTYPE, BC, RB)
+
+
+def muse_gated_norm_bwd_accum(
+    branch,
+    residual,
+    gate,
+    post_gain,
+    x,
+    norm_gain,
+    g_norm,
+    g_other,
+    temperature,
+    eps,
+    norm_eps,
+    gate_main,
+    post_main,
+    norm_main,
+    post_dtype=None,
+    norm_dtype=None,
+    rows_per_wg=GATED_ROWS,
+    norm_rows_per_wg=CENTERED_ROWS,
+    finish_cfg=(64, 64, 16),
+    waves=GATED_WAVES,
+    norm_waves=CENTERED_WAVES,
+):
+    """The backward of a gated residual whose output ``x`` feeds a centered norm (gain ``norm_gain``), in one call:
+    ``g_norm`` is the gradient of that norm's output, ``g_other`` the gradient ``x`` gets from its other consumer
+    (None: it has none). Returns (d branch, d residual) and adds the rounded gradients of the gate, of the post-norm
+    weight and of the norm weight into their ``main_grad``.
+
+    The values are those of :func:`muse_centered_norm_bwd_accum`, autograd's bf16 sum of its dx with ``g_other``, and
+    :func:`muse_gated_residual_bwd_accum` on that sum, bit for bit: the centered kernel adds ``g_other`` as it
+    stores (one launch and two passes over the rows less), and one launch finishes the three weight gradients.
+    The caller checks :func:`muse_norm_bwd_supported`."""
+    h = branch.shape[-1]
+    b2, r2, x2, gn2 = (t.reshape(-1, h).contiguous() for t in (branch, residual, x, g_norm))
+    n_rows = b2.shape[0]
+    stream = torch.cuda.current_stream(branch.device)
+    g = torch.empty_like(x2)
+    npart = torch.empty(n_rows // norm_rows_per_wg, h, dtype=torch.float32, device=branch.device)
+    ngain = norm_gain.float().contiguous()
+    if g_other is None:
+        launcher, grads = _launch_centered_bwd, (gn2,)
+    else:
+        launcher, grads = _launch_centered_sum_bwd, (gn2, g_other.reshape(-1, h).contiguous())
+    run_launcher(
+        launcher,
+        x2,
+        *grads,
+        ngain,
+        g,
+        npart,
+        h,
+        n_rows,
+        norm_rows_per_wg,
+        float(norm_eps),
+        norm_waves,
+        stream,
+    )
+    d_branch, d_res = torch.empty_like(b2), torch.empty_like(r2)
+    part = torch.empty(n_rows // rows_per_wg, 3, h, dtype=torch.float32, device=branch.device)
+    has_post = post_gain is not None
+    gate_c = gate.float().contiguous()
+    pgain = post_gain.float().contiguous() if has_post else gate_c
+    run_launcher(
+        _launch_gated_bwd,
+        b2,
+        r2,
+        g,
+        gate_c,
+        pgain,
+        d_branch,
+        d_res,
+        part,
+        h,
+        n_rows,
+        rows_per_wg,
+        float(eps),
+        1.0 / float(temperature),
+        has_post,
+        waves,
+        stream,
+    )
+    bc, rb, w = finish_cfg
+    _gated_norm_finish_kernel[(triton.cdiv(h, bc),)](
+        part,
+        npart,
+        gate_c,
+        gate_main,
+        post_main if has_post else gate_main,
+        norm_main,
+        part.shape[0],
+        npart.shape[0],
+        h,
+        1.0 / float(temperature),
+        HAS_POST=has_post,
+        GATE_DTYPE=_TL[gate.dtype],
+        POST_DTYPE=_TL[post_dtype or gate.dtype],
+        NORM_DTYPE=_TL[norm_dtype or torch.bfloat16],
+        BC=bc,
+        RB=rb,
+        num_warps=w,
+    )
+    return d_branch.view(branch.shape), d_res.view(residual.shape)
+
+
+__all__ = [
+    "muse_norm_bwd_supported",
+    "muse_centered_norm_bwd_accum",
+    "muse_gated_residual_bwd_accum",
+    "muse_gated_norm_bwd_accum",
+]

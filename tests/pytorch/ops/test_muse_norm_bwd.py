@@ -6,7 +6,8 @@
 
 """The FlyDSL backward of Muse Spark's centered norm and gated residual regions (gfx1250) against the eager formulas
 of Primus's ``compiled_norms`` (fp32 math, the same roundings): the input gradients within one bf16 rounding step,
-the weight gradients added into an fp32 ``main_grad`` that already holds a value."""
+the weight gradients added into an fp32 ``main_grad`` that already holds a value; the two regions in one call
+against the separate calls, bit for bit."""
 
 import pytest
 import torch
@@ -20,6 +21,7 @@ if not is_gfx1250():
 
 from primus_turbo.flydsl.normalization.muse_norm_bwd_kernel import (  # noqa: E402
     muse_centered_norm_bwd_accum,
+    muse_gated_norm_bwd_accum,
     muse_gated_residual_bwd_accum,
     muse_norm_bwd_supported,
 )
@@ -110,6 +112,34 @@ def test_gated_residual_bwd(rows, h, post, gate_dtype):
     assert _rel(gm - 0.25, gm_ref - 0.25) < 1e-3
     if post:
         assert _rel(pm - 0.5, pm_ref - 0.5) < 1e-3
+
+
+@pytest.mark.parametrize("post", [False, True])
+@pytest.mark.parametrize("other", [False, True])
+def test_gated_norm_bwd_is_the_separate_calls(post, other):
+    """A gated residual whose output feeds a centered norm, backward in one call: the values of the norm's backward,
+    autograd's bf16 sum of its dx with the output's other gradient and the residual's backward, bit for bit."""
+    rows, h = 512, 8192
+    branch, res, g_norm, gain, gate = _inputs(rows, h, 2, torch.float32)
+    x, _, g_other, norm_gain, _ = _inputs(rows, h, 3)
+    g_other = (
+        (g_other.float() * 1e-2).to(BF) if other else None
+    )  # the sum rounds: most of its low bits are lost
+    post_gain, post_dtype = (gain, BF) if post else (None, None)
+    refs = [torch.full((h,), v, device="cuda") for v in (0.25, 0.5, 0.75)]
+    mains = [m.clone() for m in refs]
+    dx = muse_centered_norm_bwd_accum(x, norm_gain, g_norm, EPS, refs[2], BF)
+    want = muse_gated_residual_bwd_accum(
+        branch, res, gate, post_gain, dx + g_other if other else dx, 1.0, EPS, refs[0], refs[1] if post else None,
+        post_dtype,
+    )  # fmt: skip
+    got = muse_gated_norm_bwd_accum(
+        branch, res, gate, post_gain, x, norm_gain, g_norm, g_other, 1.0, EPS, EPS, mains[0],
+        mains[1] if post else None, mains[2], post_dtype, BF,
+    )  # fmt: skip
+    assert all(torch.equal(a, b) for a, b in zip(got, want))
+    assert all(torch.equal(a, b) for a, b in zip(mains, refs))
+    assert (mains[1] != 0.5).any() == post and (mains[2] != 0.75).any()
 
 
 def test_supported():
