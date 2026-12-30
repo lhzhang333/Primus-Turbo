@@ -19,15 +19,31 @@ keeps expert order, and within an expert the micro-batch order. Everything is co
 device: no length is read back, so merging never waits for the GPU. Where the units go is worked
 out once for the operands that share their group lengths (an expert MLP's two wgrads), and one
 kernel launch per operand and micro-batch moves them.
+
+A dense wgrad's merged operands need no moving (``PRIMUS_TURBO_WGRAD_ACCUM_MERGE_DENSE``): the column
+copies of gfx1250's MX GEMM operands are ``[rows, tokens]``, so k micro-batches' copies side by side
+along the tokens are the operands of the GEMM over all of them. ``dense_mx_slot`` hands each
+micro-batch its tokens of such a pair of operands before it is quantized, the quantizers write the
+column copies there, and ``merged_dense_mx_wgrad`` runs one GEMM over the tokens written.
 """
 
-from typing import Callable, List, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import torch
 
 import primus_turbo.common.envs as envs
+from primus_turbo.pytorch.core import grad_ownership
 
-__all__ = ["merge_group", "merge_grouped_rows", "merge_mx_columns", "merge_padded_rows"]
+__all__ = [
+    "dense_merge_group",
+    "merge_group",
+    "merge_grouped_rows",
+    "merge_mx_columns",
+    "merge_padded_rows",
+    "dense_mx_columns",
+    "dense_mx_slot",
+    "merged_dense_mx_wgrad",
+]
 
 # gfx1250's MX GEMMs may read one K step past an operand whose K ends in a half step (see
 # ``_tail_safe`` in flydsl/gemm/gfx1250/gemm_mxfp8_kernel.py); its quantizers allocate the same.
@@ -41,6 +57,12 @@ _last_plan = None
 def merge_group() -> int:
     """The most micro-batches merged into one wgrad (``PRIMUS_TURBO_WGRAD_ACCUM_MERGE``; 1: no merging)."""
     return max(envs.PRIMUS_TURBO_WGRAD_ACCUM_MERGE, 1)
+
+
+def dense_merge_group() -> int:
+    """The most micro-batches merged into one dense MXFP8 wgrad (``PRIMUS_TURBO_WGRAD_ACCUM_MERGE_DENSE``; 1: no
+    merging)."""
+    return max(envs.PRIMUS_TURBO_WGRAD_ACCUM_MERGE_DENSE, 1)
 
 
 class _Plan:
@@ -245,3 +267,130 @@ def merge_mx_columns(
             out = _merge_units(parts, blocks, first.shape[0] // 16, 256, _MX_STORAGE_SLACK)
             merged.append(out.view(first.shape[0], -1).view(first.dtype))
     return merged[0], merged[1], merged[2], merged[3], group_lens, group_offs
+
+
+# ---- dense MXFP8 wgrads (gfx1250): the micro-batches' column copies side by side
+
+
+class _DenseColumns:
+    """The operands of one merged dense MXFP8 wgrad into a ``main_grad [N, K]``: ``x [K, T]`` (X^T) and
+    ``g [N, T]`` (dY^T) with their packed scales, in gfx1250's MX GEMM layout, T the tokens of the micro-batches it
+    takes. ``used``: the tokens handed out, ``left``: those whose wgrad has not run. ``g`` is allocated by the first
+    backward, and both are dropped once every token's wgrad ran."""
+
+    __slots__ = ("rows", "tokens", "used", "left", "serial", "device", "x", "x_scale", "g", "g_scale")
+
+    def __init__(self, n: int, k: int, tokens: int, device, serial: int):
+        from primus_turbo.flydsl.quantization.gfx1250.mxfp8_quant_kernel import column_buffers
+
+        self.rows, self.tokens, self.used, self.left = (n, k), tokens, 0, tokens
+        self.serial, self.device = serial, device
+        self.x, self.x_scale = column_buffers(k, tokens, device)
+        self.g = self.g_scale = None
+
+
+class DenseSlot:
+    """One micro-batch's tokens ``[t0, t1)`` of a merged dense wgrad's operands."""
+
+    __slots__ = ("columns", "t0", "t1")
+
+    def __init__(self, columns: _DenseColumns, t0: int, t1: int):
+        self.columns, self.t0, self.t1 = columns, t0, t1
+
+    def x_at(self) -> tuple:
+        """Where the activation's column copy goes: the quantizer's ``cols_at``."""
+        return self.columns.x, self.columns.x_scale, self.t0
+
+    def g_at(self) -> tuple:
+        """Where the output gradient's column copy goes: the quantizer's ``cols_at``."""
+        c = self.columns
+        if c.x is None:
+            raise RuntimeError(
+                "gemm_fp8: the merged wgrad of this micro-batch already ran and released its operands "
+                "(PRIMUS_TURBO_WGRAD_ACCUM_MERGE_DENSE): a forward takes one backward"
+            )
+        if c.g is None:
+            from primus_turbo.flydsl.quantization.gfx1250.mxfp8_quant_kernel import column_buffers
+
+            c.g, c.g_scale = column_buffers(c.rows[0], c.tokens, c.device)
+        return c.g, c.g_scale, self.t0
+
+
+# Per ``main_grad`` slice: the operands its forwards of the current step are filling, and how many of the step's
+# micro-batches got their tokens ([the step, the count]).
+_dense_open: dict = {}
+_dense_seen: dict = {}
+
+
+def dense_mx_slot(main_grad: torch.Tensor, n: int, k: int, tokens: int) -> Optional[DenseSlot]:
+    """Room for one micro-batch's column copies (``tokens`` of them, a multiple of 128) in the operands of a merged
+    wgrad into ``main_grad [n, k]``, or None: its wgrad runs on its own (no merging in this step, one micro-batch
+    left, or operands the 16x16 layout does not take side by side).
+
+    Called by the forward that quantizes the activation; its backward quantizes the output gradient into the same
+    tokens and hands the slot to ``grad_ownership.merge_writes``. The operands are laid out for the micro-batches a
+    merged write takes (``grad_ownership.merge_capacity``) of this one's token count; a micro-batch of more tokens
+    than are left opens the next ones."""
+    merge = dense_merge_group()
+    if merge <= 1 or tokens <= 0 or tokens % 128 or n % 16 or k % 16:
+        return None
+    key = (main_grad.data_ptr(), main_grad.numel(), main_grad.dtype)
+    serial = grad_ownership.step_serial()
+    seen = _dense_seen.get(key)
+    if seen is None or seen[0] != serial:
+        seen = _dense_seen[key] = [serial, 0]
+    columns = _dense_open.get(key)
+    stale = (
+        columns is None
+        or columns.serial != serial
+        or columns.x is None
+        or columns.rows != (n, k)
+        or columns.used + tokens > columns.tokens
+    )
+    if stale:
+        capacity = grad_ownership.merge_capacity(merge, seen[1])
+        if capacity <= 1:
+            _dense_open.pop(key, None)
+            seen[1] += 1
+            return None
+        columns = _dense_open[key] = _DenseColumns(n, k, capacity * tokens, main_grad.device, serial)
+    seen[1] += 1
+    slot = DenseSlot(columns, columns.used, columns.used + tokens)
+    columns.used = slot.t1
+    return slot
+
+
+def merged_dense_mx_wgrad(main_grad: torch.Tensor, held: Sequence[tuple], gemm: Callable) -> None:
+    """The wgrad of the held micro-batches (``(slot,)`` each, their column copies written) into ``main_grad``: one
+    GEMM per run of adjacent tokens, which is one for the slots of a merged write. ``gemm(g, g_scale, x, x_scale,
+    cols, tokens)`` contracts the operands' columns ``cols`` and adds the result into ``main_grad``, with the kernel
+    config of a micro-batch of ``tokens``."""
+    slots = sorted((h[0] for h in held), key=lambda s: (id(s.columns), s.t0))
+    i = 0
+    while i < len(slots):
+        first = last = slots[i]
+        i += 1
+        while i < len(slots) and slots[i].columns is first.columns and slots[i].t0 == last.t1:
+            last = slots[i]
+            i += 1
+        c = first.columns
+        gemm(c.g, c.g_scale, c.x, c.x_scale, (first.t0, last.t1), first.t1 - first.t0)
+        c.left -= last.t1 - first.t0
+        if c.left <= 0:  # every micro-batch's wgrad ran: the operands go back to the allocator now
+            c.x = c.x_scale = c.g = c.g_scale = None
+
+
+def dense_mx_columns(
+    codes: torch.Tensor, scale: torch.Tensor, t0: int, t1: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """The columns ``[t0, t1)`` (multiples of 128) of an operand in gfx1250's MX GEMM layout (codes ``[rows, T]`` in
+    16x16 blocks, rows a multiple of 16, packed scales) as an operand of their own: a copy."""
+    from primus_turbo.flydsl.quantization.gfx1250.mxfp8_quant_kernel import column_buffers
+
+    rows, groups = codes.shape[0], scale.shape[0]
+    q, s = column_buffers(rows, t1 - t0, codes.device)
+    blocks = codes.view(torch.uint8).view(rows // 16, -1, 256)[:, t0 // 16 : t1 // 16]
+    q.view(torch.uint8).view(rows // 16, -1, 256).copy_(blocks)
+    steps = scale.view(torch.uint8).view(groups, -1, 128)[:, t0 // 128 : t1 // 128]
+    s.view(torch.uint8).view(groups, -1, 128).copy_(steps)
+    return q, s

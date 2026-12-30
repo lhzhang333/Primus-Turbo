@@ -102,6 +102,7 @@ from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_heuristic import (
     MXGemmConfig,
     pick_config,
     pick_grouped_config,
+    takes_cols,
 )
 from primus_turbo.flydsl.grouped_gemm.grouped_gemm_bf16_kernel_gfx1250 import _make_lds_copy_ops
 from primus_turbo.flydsl.utils.buffer_ops import (
@@ -5196,14 +5197,15 @@ def _xnack_off_codegen():
             _os.environ["LLVM_GFX1250_ANY_XNACK_CODEGEN"] = old
 
 
-def _gemm(mode, a, sa, b, sb, out_dtype, out, accumulate, config, tabs=(None, None), m_out=None):
+def _gemm(mode, a, sa, b, sb, out_dtype, out, accumulate, config, tabs=(None, None), m_out=None, cols=None):
     """The entry points' shared body: the plan of the call's signature where there is one, else every check, the
     config (``config`` or the static pick, made safe for the K tail), the compiled launcher of the call's
-    constexprs and the plan for the next call. ``tabs``: the mode's two offset tables, ``m_out``: grouped-M's."""
+    constexprs and the plan for the next call. ``tabs``: the mode's two offset tables, ``m_out``: grouped-M's,
+    ``cols``: the dense mode's column window."""
     g0, g1 = tabs
     dev = a.get_device()
     key = (
-        (mode, config, out_dtype, accumulate, m_out, dev, a.shape, a.stride(), a.dtype),
+        (mode, config, out_dtype, accumulate, m_out, dev, a.shape, a.stride(), a.dtype, cols),
         (b.shape, b.is_contiguous(), b.dtype, b.get_device()),
         (sa.shape, sa.is_contiguous(), sa.dtype, sa.get_device()),
         (sb.shape, sb.is_contiguous(), sb.dtype, sb.get_device()),
@@ -5214,7 +5216,7 @@ def _gemm(mode, a, sa, b, sb, out_dtype, out, accumulate, config, tabs=(None, No
     plan = _PLANS.get(key)
     cur = torch._C._cuda_getDevice()
     if plan is not None:
-        fn, ints, const, slack, shape = plan
+        fn, ints, const, slack, shape, t0 = plan
         res = torch.empty(shape, dtype=out_dtype, device=a.device) if out is None else out
         o, pa, pb = res.data_ptr(), a.data_ptr(), b.data_ptr()
         # launched if out, a and b are 16-byte aligned, a (so every tensor: the key has their devices) is on the
@@ -5228,7 +5230,9 @@ def _gemm(mode, a, sa, b, sb, out_dtype, out, accumulate, config, tabs=(None, No
         ):
             p0, p1 = o if g0 is None else g0.data_ptr(), o if g1 is None else g1.data_ptr()
             stream = torch._C._cuda_getCurrentRawStream(cur)  # (the raw handle: no Stream object per launch)
-            fn(o, pa, pb, sa.data_ptr(), sb.data_ptr(), p0, p1, *ints, stream, *const)
+            # (a column window starts t0 columns into every row: 16 * t0 bytes of a block row, t0 of a scale group)
+            c0, ps = 16 * t0, (sa.data_ptr() + t0, sb.data_ptr() + t0)
+            fn(o, pa + c0, pb + c0, *ps, p0, p1, *ints, stream, *const)
             return res
     who = _WHO[mode]
     if not is_gfx1250():
@@ -5246,6 +5250,15 @@ def _gemm(mode, a, sa, b, sb, out_dtype, out, accumulate, config, tabs=(None, No
     K, N = a.shape[1], b.shape[-2]
     M = m_out if grouped else a.shape[0]
     shape = (G, M, N) if mode == VARIABLE_K else (M, N)
+    # the columns contracted: all K of them, or the dense mode's window [t0, t0 + Kc) of the operands' rows
+    t0, Kc = 0, K
+    if cols is not None:
+        t0, t1 = cols
+        if mode != DENSE or t0 % WMMA_K or t1 % WMMA_K or not 0 <= t0 <= t1 <= K:
+            raise ValueError(
+                f"{who}: cols is the dense mode's [t0, t1) of the {K} columns, in multiples of 128, got {cols}"
+            )
+        Kc = t1 - t0
     if out_dtype not in (torch.bfloat16, torch.float32):
         raise NotImplementedError(f"{who}: out_dtype {out_dtype} (bf16 or fp32)")
     if out is None and accumulate:
@@ -5256,7 +5269,7 @@ def _gemm(mode, a, sa, b, sb, out_dtype, out, accumulate, config, tabs=(None, No
         raise ValueError(f"{who}: out must be {out_dtype} {shape}, got {out.dtype} {tuple(out.shape)}")
     if out.numel() == 0:
         return out
-    if K == 0:
+    if Kc == 0:
         return out if accumulate else out.zero_()
     fp8 = torch.float8_e4m3fn
     if a.dtype != fp8 or b.dtype != fp8 or not a.is_contiguous() or not b.is_contiguous():
@@ -5293,14 +5306,17 @@ def _gemm(mode, a, sa, b, sb, out_dtype, out, accumulate, config, tabs=(None, No
         raise ValueError(f"{who}: a, b and out must be 16-byte aligned")
     bf16 = out.dtype == torch.bfloat16
     cfg = config or (
-        pick_config(M, N, K, accumulate and bf16)
+        pick_config(M, N, Kc, accumulate and bf16)
         if mode == DENSE
         else pick_grouped_config(mode, N, K, bf16, M, G=G, beta1=accumulate)
     )
+    if cols is not None and not takes_cols(cfg):
+        raise NotImplementedError(f"{who}: a column window runs the plain kpair-1 configs, got {cfg}")
     xnack_off = bool(cfg.sched & SCHED_XNACK_OFF_CODEGEN)
     cfg = cfg._replace(sched=cfg.sched & ~SCHED_XNACK_OFF_CODEGEN)
-    # variable-K: any expert may have an odd count of 128 tokens
-    cfg, slack = _tail_safe(cfg, WMMA_K if mode == VARIABLE_K else K, a, b)
+    # variable-K: any expert may have an odd count of 128 tokens. (A window's half last K step reads on into the
+    # operands' next columns or, at their end, into the same slack.)
+    cfg, slack = _tail_safe(cfg, WMMA_K if mode == VARIABLE_K else Kc, a, b)
     if cfg.sched & ((1 << 38) | (1 << 57)) and K not in (3072, 6144):
         cfg = cfg._replace(sched=cfg.sched & ~((1 << 38) | (1 << 57)))
     if cfg.persist and cfg.sched & SCHED_P384 and (K // WMMA_K % 3 or K // WMMA_K < 6):
@@ -5330,10 +5346,12 @@ def _gemm(mode, a, sa, b, sb, out_dtype, out, accumulate, config, tabs=(None, No
         cfg = cfg._replace(sched=cfg.sched & ~(1 << 273))
     if cfg.sched & (1 << 376) and K != 28 * WMMA_K:
         cfg = cfg._replace(sched=cfg.sched & ~(1 << 376))
-    k_tail = mode == VARIABLE_K or K % (WMMA_K * cfg.kpair) != 0
+    k_tail = mode == VARIABLE_K or Kc % (WMMA_K * cfg.kpair) != 0
     const = constexprs(mode, cfg, M, N, G, k_tail, not bf16, accumulate, ldc=ldc)
-    ints = (M, N, K, K, K, ldc, K, K)  # (a's and b's rows and the scales' 32-row groups are K bytes apart)
+    ints = (M, N, Kc, K, K, ldc, K, K)  # (a's and b's rows and the scales' 32-row groups are K bytes apart)
     ptrs = [t.data_ptr() for t in (out, a, b, sa, sb, out if g0 is None else g0, out if g1 is None else g1)]
+    for i, step in enumerate((16, 16, 1, 1), 1):  # (see the plan's launch)
+        ptrs[i] += step * t0
     fn = _COMPILED.get((const, xnack_off))
     if fn is not None:
         fn(*ptrs, *ints, torch._C._cuda_getCurrentRawStream(cur), *const)
@@ -5348,7 +5366,7 @@ def _gemm(mode, a, sa, b, sb, out_dtype, out, accumulate, config, tabs=(None, No
     if slack is not None:
         if len(_PLANS) >= _MAX_PLANS:
             _PLANS.clear()
-        _PLANS[key] = (fn, ints, const, slack, shape)
+        _PLANS[key] = (fn, ints, const, slack, shape, t0)
     return out
 
 
@@ -5361,13 +5379,16 @@ def gemm_mxfp8_gfx1250(
     out: torch.Tensor | None = None,
     config: MXGemmConfig | None = None,
     accumulate: bool = False,
+    cols: tuple | None = None,
 ) -> torch.Tensor:
     """``out[M, N] (+)= (a * a_scale) @ (b * b_scale)^T`` with E4M3 ``a [M, K]`` and ``b [N, K]`` dense in the
     16x16 order ``[rows/16][K/16][16][16]`` (``a``'s storage holding its last, possibly partial, 16-row block) and
     E8M0 scales (uint8 or float8_e8m0fnu) packed ``[ceil(rows/32), K/128, 32, 4]``; K a multiple of 128, N of 16.
     ``out`` bf16 or fp32; ``accumulate``: ``out = round(out + fp32 result)``. ``config`` overrides the static
-    per-shape pick."""
-    return _gemm(DENSE, a, a_scale, b, b_scale, out_dtype, out, accumulate, config)
+    per-shape pick. ``cols = (t0, t1)``, multiples of 128: the contraction runs over the operands' columns
+    ``[t0, t1)`` only and the others are not read (a wgrad over the micro-batches whose column copies were written
+    so far into operands laid out for more of them); its config is one that ``takes_cols``."""
+    return _gemm(DENSE, a, a_scale, b, b_scale, out_dtype, out, accumulate, config, cols=cols)
 
 
 def grouped_gemm_mxfp8_gfx1250(

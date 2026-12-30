@@ -650,7 +650,11 @@ def quantize_mxfp8_impl(
     with_trans: bool = False,
     scaling_recipe: Optional[ScalingRecipe] = None,
     scaling_recipe_for_trans: Optional[ScalingRecipe] = None,
+    cols_at: Optional[tuple] = None,
 ) -> Union[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """``cols_at`` (gfx1250's MX GEMM layout, 2-D ``x``, ``with_trans``): ``(q_col, s_col, first token)`` of a
+    wider column copy that takes this call's at those tokens (the gfx1250 quantizer's ``cols_at``); the wider
+    tensors come back in the column copy's place."""
     # NOTE: quantize fp8 kernel use the ISA which only available on cdna4.
     mxfp8_support, reason = check_mxfp8_support()
     assert mxfp8_support, reason
@@ -680,8 +684,9 @@ def quantize_mxfp8_impl(
     if q1250 is not None:  # gfx1250's MX GEMM layout: one pass, K and M padded to 128 as HIP does
         Q, lay = q1250
         rows, cols = with_trans or axis == x.ndim - 1, with_trans or axis != x.ndim - 1
-        out = Q.quant_mxfp8(x, out_dtype, scaling_recipe.use_2d_block, rows, cols, lay)
+        out = Q.quant_mxfp8(x, out_dtype, scaling_recipe.use_2d_block, rows, cols, lay, cols_at=cols_at)
         return out if with_trans else out[:2] if rows else out[2:]
+    assert cols_at is None, "cols_at: gfx1250's MX GEMM layout only"
 
     if with_trans:
         # FlyDSL dual-cast quant (raw E8M0 bit-matching the HIP dual, and faster): a 3D

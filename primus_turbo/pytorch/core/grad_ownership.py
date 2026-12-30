@@ -30,7 +30,10 @@ then runs over all their rows, and ``main_grad`` is read and written once instea
 once per micro-batch. It hands every write to :func:`merge_writes`, which holds the
 operands until the step's last write of that slice (the consumer says how many a step
 has: ``begin_step(writes_per_step)``) or until enough are held, and the consumer calls
-:func:`flush_held` with the slices of a gradient buffer before it reads that buffer.
+:func:`flush_held` with the slices of a gradient buffer before it reads that buffer. A producer
+that lays the merged operands out before the writes arrive (gfx1250's dense MXFP8 wgrad, whose
+quantizers write straight into them) asks :func:`merge_capacity` how many writes a merged one may
+take and tells one step's operands from the next by :func:`step_serial`.
 """
 
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
@@ -46,6 +49,8 @@ __all__ = [
     "first_write_stores",
     "first_write_slices",
     "merge_writes",
+    "merge_capacity",
+    "step_serial",
     "flush_held",
     "note_skipped",
     "validate_overwritten",
@@ -68,6 +73,8 @@ _step_begun = False
 # writes held back for a merged one.
 _writes_per_step = 1
 _held: Dict[Slice, "_HeldWrites"] = {}
+# Counts the consumer's :func:`begin_step` calls.
+_step_serial = 0
 
 
 class _HeldWrites:
@@ -159,7 +166,7 @@ def begin_step(writes_per_step: int = 1) -> FrozenSet[Slice]:
     that never read its buffers and are dropped with it.
     """
     global _written, _skipped, _previous, _first_write, _previous_first_write, _step_begun
-    global _writes_per_step
+    global _writes_per_step, _step_serial
     _previous = frozenset(_written)
     _previous_first_write = frozenset(_first_write)
     _written = set()
@@ -168,7 +175,24 @@ def begin_step(writes_per_step: int = 1) -> FrozenSet[Slice]:
     _step_begun = True
     _held.clear()
     _writes_per_step = max(int(writes_per_step), 1)
+    _step_serial += 1
     return _previous
+
+
+def step_serial() -> int:
+    """The number of :func:`begin_step` calls so far: what a producer keeps for a merged write
+    belongs to the step it was made in."""
+    return _step_serial
+
+
+def merge_capacity(group: int, seen: int = 0) -> int:
+    """The writes of one slice that its next merged write takes in the current step, for a
+    producer that hands them to :func:`merge_writes` with this ``group`` and has laid out
+    ``seen`` of the step's writes already: 1 where none would be held (no merging, no consumer
+    that announced more than one write per step, or one write left)."""
+    if group <= 1 or _writes_per_step <= 1:
+        return 1
+    return max(min(int(group), _writes_per_step - seen), 1)
 
 
 def _storages(operands) -> Set[int]:

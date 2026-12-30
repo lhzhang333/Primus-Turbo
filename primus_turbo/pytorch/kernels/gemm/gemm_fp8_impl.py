@@ -4,6 +4,7 @@
 # See LICENSE for license information.
 ###############################################################################
 
+import functools
 from typing import Tuple
 
 import torch
@@ -571,7 +572,34 @@ class GEMMFP8KernelDispatcher(AutoKernelDispatcher):
         return (m, n, k, a.dtype, b.dtype, out_dtype, trans_a, trans_b, trans_c, granularity)
 
 
-def mx1250_gemm_direct(a, a_scale_inv, b, b_scale_inv, out_dtype, out=None, allow_overwrite=False):
+def mx1250_direct_ok() -> bool:
+    """Whether ``mx1250_gemm_direct`` runs gfx1250's MX GEMMs itself for plain tensors: on gfx1250, outside
+    torch.compile, with no FP8 GEMM backend pinned and auto-tune off."""
+    if not is_gfx1250() or torch.compiler.is_compiling():
+        return False
+    pinned = GlobalBackendManager.get_gemm_backend(PrecisionType.FP8)
+    if pinned is not None and (pinned.backend is not None or pinned.auto_tune):
+        return False
+    return not GlobalBackendManager.auto_tune_enabled()
+
+
+@functools.lru_cache(maxsize=None)
+def mx1250_cols_ok(rows_a: int, rows_b: int, k: int, out_dtype: torch.dtype) -> bool:
+    """Whether gfx1250's MX GEMM ``[rows_a, k] @ [rows_b, k]^T`` into ``out_dtype`` takes a window of its operands'
+    columns (``gemm_mxfp8_gfx1250``'s ``cols``): every kernel config it runs with (storing, or adding into a bf16
+    ``out``) is one that does (``takes_cols``)."""
+    from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_heuristic import (
+        pick_config,
+        takes_cols,
+    )
+
+    betas = (False, True) if out_dtype == torch.bfloat16 else (False,)
+    return all(takes_cols(pick_config(rows_a, rows_b, k, beta1)) for beta1 in betas)
+
+
+def mx1250_gemm_direct(
+    a, a_scale_inv, b, b_scale_inv, out_dtype, out=None, allow_overwrite=False, cols=None, config_k=None
+):
     """gfx1250's MX GEMM (NT) called directly, as ``gemm_fp8_impl`` or, with ``out``, ``gemm_fp8_accum_impl`` (beta=1
     into ``out``) run it through their default backend (FlyDSL), without torch.library's per-call dispatch or the
     dispatcher's. Returns None where the custom op has to run: off gfx1250, under torch.compile, for tensor
@@ -579,18 +607,21 @@ def mx1250_gemm_direct(a, a_scale_inv, b, b_scale_inv, out_dtype, out=None, allo
     backend does not take. A torch dispatch mode over real tensors (an op counter, make_fx) and a profiler's op
     rows see the custom op only, not this call. ``allow_overwrite``: ``out`` is a weight's main_grad with this
     wgrad as its only writer, so the first write of a step may replace it
-    (``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT``)."""
-    if not is_gfx1250() or torch.compiler.is_compiling():
+    (``PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT``). ``cols = (t0, t1)``: the contraction runs over these columns of
+    the operands only (a merged wgrad over the micro-batches written so far, ``gemm_mxfp8_gfx1250``'s ``cols``),
+    with the kernel config of a contraction over ``config_k`` columns (one micro-batch's: the kernel instance its
+    wgrad runs on alone, here with more K steps); None too where that config takes no column window
+    (``mx1250_cols_ok``)."""
+    if not mx1250_direct_ok():
         return None
     if any(t is not None and type(t) is not torch.Tensor for t in (a, a_scale_inv, b, b_scale_inv, out)):
         return None
-    pinned = GlobalBackendManager.get_gemm_backend(PrecisionType.FP8)
-    if pinned is not None and (pinned.backend is not None or pinned.auto_tune):
-        return None
-    if GlobalBackendManager.auto_tune_enabled():
-        return None
     accumulate = out is not None
     if not _mx1250_can_handle(a, a_scale_inv, b, b_scale_inv, out_dtype, accumulate, out):
+        return None
+    if cols is not None and not mx1250_cols_ok(
+        a.shape[0], b.shape[0], config_k or cols[1] - cols[0], out.dtype if accumulate else out_dtype
+    ):
         return None
     from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_kernel import gemm_mxfp8_gfx1250
 
@@ -601,6 +632,13 @@ def mx1250_gemm_direct(a, a_scale_inv, b, b_scale_inv, out_dtype, out=None, allo
     # leaves the bits of an add into a cleared ``out``.
     overwrite = accumulate and grad_ownership.first_write_stores(out, allow_overwrite)
     acc = dict(out_dtype=out.dtype, out=out, accumulate=not overwrite) if accumulate else {}
+    if cols is not None:
+        acc["cols"] = cols
+        if config_k:
+            from primus_turbo.flydsl.gemm.gfx1250.gemm_mxfp8_heuristic import pick_config
+
+            beta1_bf16 = accumulate and not overwrite and out.dtype == torch.bfloat16
+            acc["config"] = pick_config(a.shape[0], b.shape[0], config_k, beta1_bf16)
     res = gemm_mxfp8_gfx1250(a, a_scale_inv, b, b_scale_inv, **acc)
     if accumulate:
         torch.autograd.graph.increment_version(out)  # as the custom op's mutation of ``out`` does

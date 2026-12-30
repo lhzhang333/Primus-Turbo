@@ -239,6 +239,14 @@ def pick_config(M: int, N: int, K: int, beta1: bool = False) -> MXGemmConfig:
     return C(256, 256, 2, 2, 2, 2, persist=True) if beta1 and cfg.kpair == 1 else cfg
 
 
+def takes_cols(cfg: MXGemmConfig) -> bool:
+    """Whether a dense config runs over a window of its operands' columns (``gemm_mxfp8_gfx1250``'s ``cols``): the
+    plain kpair-1 K loop of non-persistent workgroups, which addresses the operands by their row strides. The
+    ``SCHED_*`` paths may take the K argument for those; a half last K step (kpair 2) and the persistent decode
+    have not been run on a window."""
+    return not cfg.sched and cfg.kpair == 1 and not cfg.persist
+
+
 # Muse Spark's grouped-M experts with K = 4096: fc1 fwd (8192, 4096) and fc2 fwd / dgrad (4096, 4096). 2 x 2 clusters
 # are 5-7 % faster than 2 x 4 at 512 rows per expert and ~2 % at 1024 under uniform routing (within -3 % .. +4 % under
 # skewed routing); fc1 dgrad (K = 8192) keeps 2 x 4, where 2 x 2 is 1-12 % slower.

@@ -4,10 +4,12 @@
 # See LICENSE for license information.
 ###############################################################################
 
+from functools import partial
 from typing import Optional, Tuple, Union
 
 import torch
 
+from primus_turbo.pytorch.core import grad_ownership
 from primus_turbo.pytorch.core.backend import (
     BackendType,
 )
@@ -29,6 +31,8 @@ from primus_turbo.pytorch.kernels.gemm.gemm_fp4_impl import FP4_GEMM_MAX_OUT_BYT
 from primus_turbo.pytorch.kernels.gemm.gemm_fp8_impl import (
     gemm_fp8_accum_impl,
     gemm_fp8_impl,
+    mx1250_cols_ok,
+    mx1250_direct_ok,
     mx1250_gemm_direct,
 )
 from primus_turbo.pytorch.kernels.quantization.quantization_impl import quantize_mxfp8_impl
@@ -44,6 +48,12 @@ from primus_turbo.pytorch.ops.utils import (
     _get_fp8_dtype,
     _setup_fused_grad_accum,
     mx1250_recipes,
+)
+from primus_turbo.pytorch.ops.wgrad_merge import (
+    dense_merge_group,
+    dense_mx_columns,
+    dense_mx_slot,
+    merged_dense_mx_wgrad,
 )
 
 __all__ = ["gemm_fp8", "GEMM_FP8_KEPT_OPS"]
@@ -567,6 +577,30 @@ def _mx1250_gemm(a, a_scale_inv, trans_a, b, b_scale_inv, trans_b, out_dtype, tr
     return res if out is None else _get_dummy_wgrad(out.shape, out_dtype)
 
 
+def _merged_mx1250_wgrad(
+    main_grad: torch.Tensor, held: list, out_dtype: torch.dtype, granularity: int
+) -> None:
+    """gfx1250: the fused wgrad of the held micro-batches (their ``wgrad_merge.DenseSlot``) into ``main_grad``, one
+    GEMM over all their tokens: the column copies were quantized side by side into its two operands."""
+
+    def gemm(g, g_scale, x, x_scale, cols, tokens):
+        res = mx1250_gemm_direct(
+            g, g_scale, x, x_scale, out_dtype, main_grad, allow_overwrite=True, cols=cols, config_k=tokens
+        )
+        if (
+            res is None
+        ):  # the custom op's path (see ``_mx1250_gemm``), on these columns as operands of their own
+            g, g_scale = dense_mx_columns(g, g_scale, *cols)
+            x, x_scale = dense_mx_columns(x, x_scale, *cols)
+            args = (g, g_scale, False, x, x_scale, True, out_dtype, False)
+            flydsl = BackendType.FLYDSL.value
+            _bgrad_gemm_fp8_impl_wrapper(
+                *args, granularity=granularity, default_backend=flydsl, inplace_add_to_out=True, out=main_grad
+            )
+
+    merged_dense_mx_wgrad(main_grad, held, gemm)
+
+
 # The MX GEMM's recipes, built once at import: a ScalingRecipe built inside a compiled region is an opaque object whose
 # fields traced code cannot read, while these module constants can be.
 _MX_ROWS = ScalingRecipe()
@@ -817,6 +851,15 @@ class FP8GemmMXFunction(torch.autograd.Function):
         who, fuse = "gemm_fp8 (MX_BLOCKWISE)", fuse_bgrad_accum_pattern
         mx1250 = is_gfx1250() and mx1250_recipes(who, config, out_dtype, a, a_t, b, b_t, fuse=fuse)
         fuse_bgrad_accum, main_grad = _setup_fused_grad_accum(b, fuse_bgrad_accum_pattern)
+        # gfx1250: where the step merges the wgrads of several micro-batches into a fused main_grad
+        # (PRIMUS_TURBO_WGRAD_ACCUM_MERGE_DENSE), their column copies are quantized side by side into the operands
+        # of one GEMM over all their tokens: this micro-batch's tokens of them (None: its wgrad runs on its own)
+        slot = None
+        if mx1250 and fuse_bgrad_accum and dense_merge_group() > 1:
+            if type(a) is torch.Tensor and a.dim() == 2 and mx1250_direct_ok():
+                tokens = -(-a.shape[0] // 128) * 128
+                if mx1250_cols_ok(*main_grad.shape, tokens, main_grad.dtype):
+                    slot = dense_mx_slot(main_grad, *main_grad.shape, tokens)
 
         # Scale preshuffle is NOT done here: the quant emits raw E8M0 [dim, K//32]
         # scales and each GEMM backend implicitly preshuffles right before its own
@@ -851,6 +894,7 @@ class FP8GemmMXFunction(torch.autograd.Function):
                 with_trans=True,
                 scaling_recipe=a_scaling_recipe,
                 scaling_recipe_for_trans=a_t_scaling_recipe,
+                cols_at=None if slot is None else slot.x_at(),
             )
 
         if isinstance(b, QuantizedTensor):
@@ -891,7 +935,11 @@ class FP8GemmMXFunction(torch.autograd.Function):
             default_backend=_stage_backend(config, BackendType.FLYDSL),
         )
 
-        ctx.save_for_backward(a_col, a_col_scale, b_col, b_col_scale)
+        if slot is None:
+            ctx.save_for_backward(a_col, a_col_scale, b_col, b_col_scale)
+        else:  # (the activation's column copy is in the merged wgrad's operand)
+            ctx.save_for_backward(b_col, b_col_scale)
+        ctx.wgrad_slot = slot
         ctx.out_dtype = out_dtype
         ctx.config = config
         ctx.fuse_bgrad_accum = fuse_bgrad_accum
@@ -901,7 +949,11 @@ class FP8GemmMXFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        a_col, a_col_scale, b_col, b_col_scale = ctx.saved_tensors
+        slot = getattr(ctx, "wgrad_slot", None)
+        if slot is None:
+            a_col, a_col_scale, b_col, b_col_scale = ctx.saved_tensors
+        else:
+            b_col, b_col_scale = ctx.saved_tensors
 
         if ctx.fp4_config is not None:
             # The padded rows' output gradient is zero, so they add nothing to dW; their dX rows are dropped.
@@ -942,6 +994,7 @@ class FP8GemmMXFunction(torch.autograd.Function):
             with_trans=True,
             scaling_recipe=g_scaling_recipe,
             scaling_recipe_for_trans=g_scaling_recipe,
+            cols_at=None if slot is None else slot.g_at(),
         )
 
         grad_a = (_mx1250_gemm if mx1250 else gemm_fp8_impl)(
@@ -957,22 +1010,32 @@ class FP8GemmMXFunction(torch.autograd.Function):
             default_backend=_stage_backend(ctx.config, BackendType.FLYDSL),
         )
 
-        grad_b = (_mx1250_gemm if mx1250 else _bgrad_gemm_fp8_impl_wrapper)(
-            g_col,
-            g_col_scale,
-            False,
-            a_col,
-            a_col_scale,
-            True,
-            ctx.out_dtype,
-            False,
-            granularity=ctx.config.granularity.value,
-            default_backend=_stage_backend(
-                ctx.config, BackendType.HIPBLASLT if ctx.fuse_bgrad_accum else BackendType.FLYDSL
-            ),
-            inplace_add_to_out=ctx.fuse_bgrad_accum,
-            out=ctx.main_grad,
-        )
+        if slot is not None:
+            # both column copies are in the merged wgrad's operands: it runs with the step's last micro-batch of this
+            # weight, or when the operands are full (and whatever is held, before the gradient buffer is read)
+            granularity = ctx.config.granularity.value
+            flush = partial(_merged_mx1250_wgrad, out_dtype=ctx.out_dtype, granularity=granularity)
+            held = grad_ownership.merge_writes(ctx.main_grad, (slot,), flush, dense_merge_group())
+            if held is not None:
+                flush(ctx.main_grad, held)
+            grad_b = _get_dummy_wgrad(ctx.main_grad.shape, ctx.out_dtype)
+        else:
+            grad_b = (_mx1250_gemm if mx1250 else _bgrad_gemm_fp8_impl_wrapper)(
+                g_col,
+                g_col_scale,
+                False,
+                a_col,
+                a_col_scale,
+                True,
+                ctx.out_dtype,
+                False,
+                granularity=ctx.config.granularity.value,
+                default_backend=_stage_backend(
+                    ctx.config, BackendType.HIPBLASLT if ctx.fuse_bgrad_accum else BackendType.FLYDSL
+                ),
+                inplace_add_to_out=ctx.fuse_bgrad_accum,
+                out=ctx.main_grad,
+            )
 
         return (
             grad_a,  # a

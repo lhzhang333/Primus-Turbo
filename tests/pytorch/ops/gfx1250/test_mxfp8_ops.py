@@ -441,6 +441,50 @@ def test_fused_wgrad_merged(first_write, monkeypatch):
         assert snr_db(got, want) >= 100
 
 
+@on_gfx1250
+def test_fused_dense_wgrad_merged(first_write, monkeypatch):
+    """``PRIMUS_TURBO_WGRAD_ACCUM_MERGE_DENSE=3`` under a consumer that announces four writes per step (Muse Spark's
+    latent-down projection at 4096 tokens, a shape whose kernel config takes a column window): the first three
+    micro-batches' column copies are quantized side by side and their wgrads run as one GEMM over all their tokens,
+    the fourth runs on its own. main_grad is the sum of the four separate GEMMs up to the order of the fp32
+    additions; the outputs and the dgrads are bitwise the same. Shapes whose config takes no window (a bf16
+    main_grad's accumulating one, the toy linear's kpair 2) keep one GEMM per micro-batch."""
+    monkeypatch.setenv("PRIMUS_TURBO_WGRAD_ACCUM_MERGE_DENSE", "3")
+    x, w, dy = _dense_data(4096, 4096, 8192)
+    windows, direct = [], gemm_fp8_mod.mx1250_gemm_direct
+    monkeypatch.setattr(
+        gemm_fp8_mod,
+        "mx1250_gemm_direct",
+        lambda *a, **kw: (windows.append(kw.get("cols")), direct(*a, **kw))[1],
+    )
+
+    def four_microbatches(fill, held=False):
+        cached = _cached(w, torch.float32)
+        main_grad = cached.data.main_grad.fill_(fill)
+        outs = []
+        for i in range(4):
+            xl = (x * (1 + 0.25 * i)).requires_grad_()
+            out = gemm_fp8(
+                xl, cached, trans_b=True, out_dtype=BF16, config=MX, fuse_bgrad_accum_pattern="megatron"
+            )
+            out.backward(dy)
+            outs += [out.detach(), xl.grad]
+            assert not held or i >= 2 or (main_grad == fill).all(), "written before the merged GEMM"
+        return main_grad, outs
+
+    ref, ref_outs = four_microbatches(0.0)  # no consumer: nothing is held, every wgrad adds
+    assert all(cols is None for cols in windows)
+    first_write.begin_step(writes_per_step=4)
+    del windows[:]
+    got, outs = four_microbatches(3.0, held=True)
+    assert (0, 3 * 4096) in windows and sum(cols is not None for cols in windows) == 1
+    assert all(torch.equal(a, b) for a, b in zip(outs, ref_outs))
+    assert snr_db(got, ref) >= 100
+    assert gemm_impl.mx1250_cols_ok(4096, 8192, 4096, torch.float32)
+    assert not gemm_impl.mx1250_cols_ok(4096, 8192, 4096, BF16)
+    assert not gemm_impl.mx1250_cols_ok(1536, 1024, 512, torch.float32)
+
+
 def _combine(rows, order, k):
     """Each token's k permuted rows summed in a fixed order (fp32): a deterministic unpermute / permute backward."""
     return rows.float().index_select(0, order).view(-1, k, rows.shape[1]).sum(1).to(rows.dtype)

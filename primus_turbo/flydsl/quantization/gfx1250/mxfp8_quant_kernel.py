@@ -674,15 +674,20 @@ def _run(
     clamp=0.0,
     alpha=1.0,
     offset=0.0,
+    cstride=None,
 ):
     """Launch one kernel of the family: ``mc`` / 128 token tiles x ceil(``k`` / 128). ``outs`` = (q_row, s_row,
     q_col, s_col, lens / offs of the column copy, of the row copy (int64 [2, G + 1]: lens, offsets)), any None. The
     compiled launcher of a constexpr tail is called with the tensors' data_ptr() ints (no per-call pointer
-    objects); compiling runs the call itself."""
+    objects); compiling runs the call itself. ``cstride``: the tokens of a row of the column copy where it is
+    written into a wider one (``outs``' q_col and s_col then start at this call's first token), default ``mc``:
+    the kernel takes the copy's row length and its token tiles as separate arguments."""
     batch = 1 if x.ndim == 2 else x.shape[0]
     grid = (mc // BM) * -(-k // BK)
     if grid == 0 or batch == 0:
         return
+    if cstride is not None:
+        mc = cstride
     if BK * mc >= 2**31:
         raise ValueError(
             f"mxfp8_quant_gfx1250: 128 x {mc} tokens overflow the column copy's 32-bit byte offsets"
@@ -846,7 +851,52 @@ def _reuse(into, specs, m, x):
     return tuple(into)
 
 
-def _dense(x, out_dtype, blk_2d, out, lay, into=None):
+def column_buffers(rows, tokens, device, layout=SHUF_COL):
+    """The codes ``[rows, tokens]`` and packed scales of a column copy that several ``quant_mxfp8`` calls fill
+    side by side (``cols_at``): uninitialized, in one allocation with the GEMM operands' storage slack. ``tokens``
+    is a multiple of 128."""
+    if tokens % BK or tokens <= 0 or rows <= 0:
+        raise ValueError(
+            f"mxfp8_quant_gfx1250: column buffers of {rows} rows x {tokens} tokens (a multiple of 128)"
+        )
+    return _carve(_spec((), rows, tokens, layout & SHUF_COL), device)
+
+
+def _window(cols_at, K, Mc, lay, x):
+    """``cols_at``'s ``(q, s, t0)`` checked for a column copy of ``Mc`` tokens x ``K`` rows in ``lay``: the
+    copy's codes and scales as flat views that start at token ``t0`` of the wider ones, and their tokens."""
+    if not isinstance(cols_at, (tuple, list)) or len(cols_at) != 3:
+        raise ValueError("mxfp8_quant_gfx1250: cols_at is (q_col, s_col, first token) of column_buffers'")
+    q, s, t0 = cols_at
+    T = q.shape[-1] if isinstance(q, torch.Tensor) and q.ndim == 2 else -1
+    ok = (
+        T > 0
+        and isinstance(s, torch.Tensor)
+        and q.dtype == torch.float8_e4m3fn
+        and s.dtype == _E8
+        and q.device == x.device == s.device
+        and tuple(q.shape) == (K, T)
+        and tuple(s.shape) == (-(-K // 32), T // BK, 32, 4)
+        and q.is_contiguous()
+        and s.is_contiguous()
+        and T % BK == 0
+        and (K % 16 == 0 or not lay & SHUF_COL)
+        and isinstance(t0, int)
+        and t0 % BK == 0
+        and 0 <= t0 <= T - Mc
+        and q.data_ptr() % 16 == 0
+        and s.data_ptr() % 16 == 0
+    )
+    if not ok:
+        got = [(tuple(t.shape), t.dtype, t.device) if isinstance(t, torch.Tensor) else t for t in (q, s)]
+        raise ValueError(
+            f"mxfp8_quant_gfx1250: cols_at must be column_buffers({K}, T) on {x.device} and a first token "
+            f"(a multiple of 128) with room for {Mc} tokens, got {got}, {t0}"
+        )
+    return q.view(-1)[t0 * (16 if lay & SHUF_COL else 1) :], s.view(-1)[t0:], T
+
+
+def _dense(x, out_dtype, blk_2d, out, lay, into=None, cols_at=None):
     x = _check(x, out_dtype, (2, 3))
     *b, M, K = x.shape
     Mc = _ceil128(M)
@@ -855,6 +905,13 @@ def _dense(x, out_dtype, blk_2d, out, lay, into=None):
     )  # (a 2-D row copy in blocks: whole 16-row blocks)
     rspec = _spec(b, Mb, _ceil128(K), lay & SHUF_ROW, not lay & _PACK) if out & O_ROWS else None
     cspec = _spec(b, K, Mc, lay & SHUF_COL) if out & O_COLS else None
+    cstride = None
+    if cols_at is not None:
+        if into is not None or b or not out & O_COLS:
+            raise ValueError(
+                "mxfp8_quant_gfx1250: cols_at takes the column copy of a 2-D input, without into"
+            )
+        cspec = None
     if into is not None:
         qr, sr, qc, sc = _reuse(into, (rspec, cspec), M, x)
     else:
@@ -862,18 +919,29 @@ def _dense(x, out_dtype, blk_2d, out, lay, into=None):
         if qr is not None and Mb != M:
             qr = qr[:M]
         qc, sc = _carve(cspec, x.device) if cspec else (None, None)
-    _run(P_DENSE, out, lay, x, (qr, sr, qc, sc, None, None), M, Mc, K, int(blk_2d))
+    if cols_at is not None:
+        # a row of the wider copy is ``cstride`` tokens: a 16x16 block row of codes 16 * cstride bytes, a 32-row
+        # group of scales cstride bytes, and this call's tokens start t0 * 16 / t0 bytes into each of them
+        qc, sc, cstride = _window(cols_at, K, Mc, lay, x)
+    _run(P_DENSE, out, lay, x, (qr, sr, qc, sc, None, None), M, Mc, K, int(blk_2d), cstride=cstride)
+    if cols_at is not None:
+        qc, sc = cols_at[:2]
     return qr, sr, qc, sc
 
 
-def quant_mxfp8(x, out_dtype=torch.float8_e4m3fn, blk_2d=False, rows=True, cols=True, layout=0, into=None):
+def quant_mxfp8(
+    x, out_dtype=torch.float8_e4m3fn, blk_2d=False, rows=True, cols=True, layout=0, into=None, cols_at=None
+):
     """Dual cast of x [M, K] or [B, M, K] bf16, read once: (q_row [.., M, K'], s_row, q_col [.., K, M'], s_col) in
     ``layout``, K' = ceil128(K), M' = ceil128(M). ``blk_2d``: 32 x 32 blocks (weights), one scale per block shared
     by both copies; otherwise 1 x 32 blocks along each copy's rows. ``rows`` / ``cols`` False leave that copy out
     (None). ``into``: the tuple an earlier call with the same arguments returned for an input of this shape; the
     copies are written there, with no allocation, and it is returned (a weight requantized once per step keeps
-    its operands' storage). Nothing else may still read the old contents."""
-    return _dense(x, out_dtype, blk_2d, *_copies(rows, cols, layout), into=into)
+    its operands' storage). Nothing else may still read the old contents. ``cols_at`` (2-D x): ``(q_col [K, T],
+    s_col, t0)``, ``column_buffers``' tensors and a first token (a multiple of 128): the column copy is written
+    at tokens ``[t0, t0 + M')`` of that wider one, which is returned in its place, so that the copies of several
+    inputs sit side by side as the operand of one GEMM over all their tokens."""
+    return _dense(x, out_dtype, blk_2d, *_copies(rows, cols, layout), into=into, cols_at=cols_at)
 
 
 def quant_mxfp8_rows(x, out_dtype=torch.float8_e4m3fn):

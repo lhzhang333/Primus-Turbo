@@ -57,6 +57,7 @@ if TYPE_CHECKING:
     PRIMUS_TURBO_ATTN_V3_ATOMIC_FP32: bool = True
     PRIMUS_TURBO_WGRAD_ACCUM_OVERWRITE_OUT: bool = False
     PRIMUS_TURBO_WGRAD_ACCUM_MERGE: int = 0
+    PRIMUS_TURBO_WGRAD_ACCUM_MERGE_DENSE: int = 0
     PRIMUS_TURBO_ATTN_BWD_IMPL: str = "stock"
     PRIMUS_TURBO_EP_FORCE_CURRENT_STREAM: bool = False
     PRIMUS_TURBO_JAX_DEEPEP_MODE: str | None = None
@@ -331,6 +332,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # A value that is not a non-negative integer raises ValueError.
     "PRIMUS_TURBO_WGRAD_ACCUM_MERGE": env_non_negative_int(
         "PRIMUS_TURBO_WGRAD_ACCUM_MERGE", 0, "expected a non-negative integer (micro-batches)"
+    ),
+    # The most micro-batches whose fused dense MXFP8 wgrads (``gemm_fp8`` on gfx1250) run as one GEMM
+    # over all their tokens, so that ``main_grad`` is read and written once for them instead of once
+    # per micro-batch (0 and 1: off). Their column copies are quantized side by side into the
+    # operands of that GEMM, so nothing is copied, and stay alive until it runs: N + K bytes per
+    # token of every held micro-batch for an ``[N, K]`` weight. It needs the consumer of
+    # PRIMUS_TURBO_WGRAD_ACCUM_MERGE and is set independently of it. A wgrad whose kernel config
+    # does not take a window of its operands' columns runs per micro-batch as before. A value that
+    # is not a non-negative integer raises ValueError.
+    "PRIMUS_TURBO_WGRAD_ACCUM_MERGE_DENSE": env_non_negative_int(
+        "PRIMUS_TURBO_WGRAD_ACCUM_MERGE_DENSE", 0, "expected a non-negative integer (micro-batches)"
     ),
     # Implementation behind primus_turbo.flydsl.attention.flash_attn_bwd: "stock" (unset or empty;
     # the FLUX fork when FLUX_ATTN_FLYDSL=1) or "mlperf", the fork carrying the MLPerf

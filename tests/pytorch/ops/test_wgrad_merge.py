@@ -6,11 +6,13 @@
 
 """Several micro-batches' expert wgrads as one (``PRIMUS_TURBO_WGRAD_ACCUM_MERGE``): the merged operands of
 ``ops/wgrad_merge.py`` (on the host, and on the device where its copy kernel runs) and the holding of
-``core.grad_ownership.merge_writes``."""
+``core.grad_ownership.merge_writes``; and the tokens a dense MXFP8 wgrad's micro-batches get in the operands of one
+GEMM (``PRIMUS_TURBO_WGRAD_ACCUM_MERGE_DENSE``)."""
 
 import pytest
 import torch
 
+from primus_turbo.common import envs
 from primus_turbo.pytorch.ops.wgrad_merge import (
     merge_grouped_rows,
     merge_mx_columns,
@@ -137,6 +139,71 @@ def test_merge_mx_columns(device):
         raw = scale.permute(0, 2, 1, 3).reshape(r, -1)  # pack_scales' inverse
         blocks = [[x // 32 for x in row] for row in starts], [[x // 32 for x in row] for row in pads]
         assert torch.equal(raw[:, : used // 32], _expert_major(plain, which + 1, *blocks))
+
+
+def _dense_step(own, main_grad, tokens, drop=()):
+    """One step of a dense layer, micro-batch by micro-batch (forward, then backward unless in ``drop``): the slots,
+    and what ran in order: a merged GEMM as (its columns, the config's tokens, the operands' tokens), a micro-batch
+    without a slot as its index."""
+    from primus_turbo.pytorch.ops import wgrad_merge
+
+    ran, slots = [], []
+
+    def flush(grad, held):
+        def gemm(g, g_scale, x, x_scale, cols, tokens):
+            assert g.shape[1] == x.shape[1] == x_scale.shape[1] * 128
+            ran.append((cols, tokens, x.shape[1]))
+
+        wgrad_merge.merged_dense_mx_wgrad(grad, held, gemm)
+
+    for i, t in enumerate(tokens):
+        slot = wgrad_merge.dense_mx_slot(main_grad, *main_grad.shape, t)
+        slots.append(slot)
+        if slot is None:
+            ran.append(i)
+        elif i not in drop:
+            assert slot.x_at()[2] == slot.g_at()[2] == slot.t0
+            held = own.merge_writes(main_grad, (slot,), flush, wgrad_merge.dense_merge_group())
+            if held is not None:
+                flush(main_grad, held)
+    own.flush_held()
+    return slots, ran
+
+
+def test_dense_slots_lay_the_micro_batches_side_by_side(grad_ownership_log, monkeypatch):
+    """``dense_mx_slot`` under ``PRIMUS_TURBO_WGRAD_ACCUM_MERGE_DENSE=3``: each micro-batch gets the next tokens of
+    operands laid out for the micro-batches a merged write takes, which run as one GEMM and are released; the rest
+    of a step (one micro-batch left, a longer one than fits) runs on its own."""
+    pytest.importorskip("primus_turbo.flydsl.quantization.gfx1250.mxfp8_quant_kernel")
+    own, main_grad, T = grad_ownership_log, torch.empty(64, 32), 256
+    monkeypatch.setenv("PRIMUS_TURBO_WGRAD_ACCUM_MERGE_DENSE", "3")
+    assert _dense_step(own, main_grad, [T, T])[1] == [0, 1]  # no consumer: nothing is merged
+    own.begin_step(writes_per_step=7)
+    slots, ran = _dense_step(own, main_grad, [T] * 7)
+    assert ran == [((0, 3 * T), T, 3 * T)] * 2 + [6]
+    assert slots[0].columns is slots[2].columns is not slots[3].columns
+    assert slots[0].columns.x is None and slots[0].columns.g is None  # released with their GEMM
+    with pytest.raises(RuntimeError, match="takes one backward"):
+        slots[0].g_at()
+    own.begin_step(writes_per_step=5)  # 3 + 2: the second operands are laid out for the two that are left
+    assert _dense_step(own, main_grad, [T] * 5)[1] == [((0, 3 * T), T, 3 * T), ((0, 2 * T), T, 2 * T)]
+    own.begin_step(writes_per_step=3)  # a forward whose backward never runs: the tokens on either side of it
+    assert _dense_step(own, main_grad, [T] * 3, drop=(1,))[1] == [
+        ((0, T), T, 3 * T),
+        ((2 * T, 3 * T), T, 3 * T),
+    ]
+    own.begin_step(writes_per_step=3)  # a longer micro-batch takes what is left; the next finds no room
+    assert _dense_step(own, main_grad, [T, 2 * T, T])[1] == [2, ((0, 3 * T), T, 3 * T)]
+    own.begin_step(writes_per_step=2)  # operands the 16 x 16 block layout does not take side by side
+    assert (
+        _dense_step(own, torch.empty(24, 32), [T, T])[1]
+        == _dense_step(own, main_grad, [100, 100])[1]
+        == [0, 1]
+    )
+    monkeypatch.setenv("PRIMUS_TURBO_WGRAD_ACCUM_MERGE_DENSE", "1")
+    envs.reset_cache()
+    own.begin_step(writes_per_step=2)
+    assert _dense_step(own, main_grad, [T, T])[1] == [0, 1]
 
 
 def test_merge_writes_holds_until_the_last_write_or_a_full_group(grad_ownership_log):
