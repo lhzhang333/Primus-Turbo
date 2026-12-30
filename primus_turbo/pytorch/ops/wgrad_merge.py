@@ -17,8 +17,8 @@ expert order without gaps: rows of a BF16 ``[M, K]`` activation or gradient, or 
 of gfx1250's MXFP8 column copies (128-column groups of their packed scales). The merged operand
 keeps expert order, and within an expert the micro-batch order. Everything is computed on the
 device: no length is read back, so merging never waits for the GPU. Where the units go is worked
-out once for the operands that share their group lengths (an expert MLP's two wgrads), and one
-kernel launch per operand and micro-batch moves them.
+out once for the operands that share their group lengths (an expert MLP's two wgrads) in one kernel
+launch, and one launch per operand moves the units of all its micro-batches.
 
 A dense wgrad's merged operands need no moving (``PRIMUS_TURBO_WGRAD_ACCUM_MERGE_DENSE``): the column
 copies of gfx1250's MX GEMM operands are ``[rows, tokens]``, so k micro-batches' copies side by side
@@ -90,6 +90,13 @@ class _Plan:
             spare = spare + (sizes[i] - self.ends[i, -1])
 
     @classmethod
+    def of(cls, sizes: Sequence[int], lens, offs, ends, shifts) -> "_Plan":
+        """The plan with these fields."""
+        plan = object.__new__(cls)
+        plan.sizes, plan.lens, plan.offs, plan.ends, plan.shifts = tuple(sizes), lens, offs, ends, shifts
+        return plan
+
+    @classmethod
     def of_rows(cls, lens: torch.Tensor, sizes: Sequence[int]) -> "_Plan":
         """``_Plan(lens, lens.cumsum(1) - lens, sizes)``: on the GPU from one launch."""
         from primus_turbo.triton.grouped_gemm.grouped_gemm_wgrad_merge_kernel import (
@@ -99,22 +106,41 @@ class _Plan:
 
         if not (lens.is_cuda and lens.dtype == torch.int64 and lens.shape[0] <= ROWS_PLAN_MAX_K):
             return cls(lens, lens.cumsum(1) - lens, sizes)
-        plan = object.__new__(cls)
-        plan.sizes = tuple(sizes)
-        plan.lens, plan.offs, plan.ends, plan.shifts = build_rows_plan(lens.contiguous(), plan.sizes)
-        return plan
+        return cls.of(sizes, *build_rows_plan(lens.contiguous(), tuple(sizes)))
+
+    @classmethod
+    def of_mx_columns(cls, offs: Sequence[torch.Tensor], sizes: Sequence[int]) -> tuple:
+        """For the micro-batches' ``group_offs [G + 1]`` in columns (128-padded experts without gaps) and their
+        128-column group counts ``sizes``: ``(the plan in 128-column groups, the plan in 16-column blocks, the merged
+        operands' group_lens [G] and group_offs [G + 1] in columns)``; on the GPU from one launch."""
+        from primus_turbo.triton.grouped_gemm.grouped_gemm_wgrad_merge_kernel import (
+            ROWS_PLAN_MAX_K,
+            build_mx_plan,
+        )
+
+        if len(offs) <= ROWS_PLAN_MAX_K and all(
+            o.is_cuda and o.dtype == torch.int64 and o.is_contiguous() for o in offs
+        ):
+            group_lens, group_offs, groups, blocks = build_mx_plan(offs, tuple(sizes))
+            return (
+                cls.of(sizes, *groups),
+                cls.of([size * 8 for size in sizes], *blocks),
+                group_lens,
+                group_offs,
+            )
+        steps = torch.stack(list(offs)) // 128
+        groups = cls(steps[:, 1:] - steps[:, :-1], steps[:, :-1], sizes)
+        return groups, groups.finer(8), groups.lens * 128, groups.offs * 128
 
     def finer(self, by: int) -> "_Plan":
         """The plan of the same units cut into ``by`` equal pieces each."""
-        plan = object.__new__(_Plan)
-        plan.sizes = tuple(size * by for size in self.sizes)
-        plan.lens, plan.offs, plan.ends, plan.shifts = (
+        return _Plan.of(
+            [size * by for size in self.sizes],
             self.lens * by,
             self.offs * by,
             self.ends * by,
             self.shifts * by,
         )
-        return plan
 
     def destinations(self) -> List[torch.Tensor]:
         """The place of every unit of every micro-batch (int64 ``[sizes[i]]``)."""
@@ -158,9 +184,7 @@ def _merge_units(
             merge_units,
         )
 
-        target = merged.view(torch.int64)
-        for i, source in enumerate(words):
-            merge_units(target, source, plan.ends[i], plan.shifts[i])
+        merge_units(merged.view(torch.int64), words, plan.ends, plan.shifts)
         return merged
     for dest, part in zip(plan.destinations(), parts):
         merged.index_copy_(1, dest, part.contiguous().view(torch.uint8).view(rows, -1, unit))
@@ -228,8 +252,7 @@ def merge_padded_rows(
                 merge_units,
             )
 
-            for i, source in enumerate(words):
-                merge_units(target.view(torch.int64), source, bounds[i], shifts[i], skip_odd=True)
+            merge_units(target.view(torch.int64), words, bounds, shifts, skip_odd=True)
         else:
             for i, (s, size) in enumerate(zip(sets, sizes)):
                 row = torch.arange(size, device=first.device)
@@ -249,9 +272,7 @@ def merge_mx_columns(
     sizes = tuple(s[0].shape[1] // 128 for s in sets)
 
     def build():
-        offs = torch.stack([s[4] for s in sets]) // 128
-        groups = _Plan(offs[:, 1:] - offs[:, :-1], offs[:, :-1], sizes)
-        return groups, groups.finer(8), groups.lens * 128, groups.offs * 128
+        return _Plan.of_mx_columns([s[4] for s in sets], sizes)
 
     # the scales' plan, in 128-column groups, and the codes', in blocks of 16 columns
     groups, blocks, group_lens, group_offs = _shared_plan([s[4] for s in sets], sizes, build)

@@ -141,6 +141,29 @@ def test_merge_mx_columns(device):
         assert torch.equal(raw[:, : used // 32], _expert_major(plain, which + 1, *blocks))
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")
+@pytest.mark.parametrize("k", [1, 2, 6, 8])
+@pytest.mark.parametrize("groups", [4, 64, 100])
+def test_mx_plans_from_one_launch_match_the_host_plans(k, groups):
+    """The device plans of ``merge_mx_columns`` (128-column groups and 16-column blocks, one launch) against the
+    host ``_Plan``s: empty experts, and spare columns behind each micro-batch's last expert."""
+    from primus_turbo.pytorch.ops.wgrad_merge import _Plan
+
+    g = torch.Generator().manual_seed(k * 1000 + groups)
+    steps = torch.randint(0, 5, (k, groups), generator=g)
+    steps[:, ::7] = 0
+    offs = torch.zeros(k, groups + 1, dtype=torch.int64)
+    offs[:, 1:] = steps.cumsum(1) * 128
+    sizes = [int(n) + int(torch.randint(0, 3, (1,), generator=g)) for n in steps.sum(1)]
+    ref = _Plan.of_mx_columns(list(offs), sizes)
+    got = _Plan.of_mx_columns([o.cuda() for o in offs], sizes)
+    for plan, want in zip(got[:2], ref[:2]):
+        assert plan.sizes == want.sizes
+        for name in ("lens", "offs", "ends", "shifts"):
+            assert torch.equal(getattr(plan, name).cpu(), getattr(want, name)), name
+    assert torch.equal(got[2].cpu(), ref[2]) and torch.equal(got[3].cpu(), ref[3])
+
+
 def _dense_step(own, main_grad, tokens, drop=()):
     """One step of a dense layer, micro-batch by micro-batch (forward, then backward unless in ``drop``): the slots,
     and what ran in order: a merged GEMM as (its columns, the config's tokens, the operands' tokens), a micro-batch
